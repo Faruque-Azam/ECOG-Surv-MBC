@@ -1,0 +1,1837 @@
+---
+title: "Performance status mix and survival before and after progression in metastatic breast cancer: a trial-level analysis of 575 phase II arms"
+subtitle: "ECOG composition versus wECOG, multiple imputation on the full dataset, and fitness models for ORR, mPFS, PPS and mOS"
+author: "Faruque Azam"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+params:
+  data_file: "MBC_Dataset_ecog_pps.xlsx"
+  out_dir: "ECOG_PPS_output"
+  m: 20
+  maxit: 25
+  seed: 329
+  reuse_imputation: true
+  app_dir: "TrialMix-MBC_app"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center",
+                      fig.width = 10, fig.height = 5, dpi = 300, out.width = "100%")
+```
+
+# Overview
+
+**Question.** How is the fitness of the enrolled population related to survival after progression (PPS) in metastatic breast cancer (MBC) phase II trials, compared with its relation to response and progression-free survival, and how does that shift overall survival (OS) expectations?
+
+**Data.** `MBC_Dataset_ecog_pps.xlsx`, sheet `dataset_ecog` (1,087 arms). The analyzed arms are the 575 arms with both median PFS (mPFS) and median OS (mOS) reported; they are identical to the sheet `df_ecog_pps` (checked below). PPS is defined operationally as mOS minus mPFS.
+
+**Fitness measures.** For each arm, the percentages of patients with ECOG 0, 1, 2 and 3, and the weighted ECOG, wECOG = (%ECOG 1 + 2 × %ECOG 2 + 3 × %ECOG 3)/100, the mean ECOG grade of the arm. An increase of 0.1 in wECOG means 10% of patients one grade worse.
+
+**Approach.**
+
+1. Audit ECOG reporting and apply the rule fixed before any outcome model was fitted: the ECOG percentages are the primary fitness measure unless ECOG 2 or worse (ECOG ≥2) has too little spread to estimate.
+2. Multiple imputation on all 1,087 arms (20 imputations): ORR, the ECOG composition (and hence wECOG), subtype and line of therapy, plus arm size and median age for sensitivity analyses. mPFS and mOS enter the imputation model; arms without both outcomes are then removed before analysis (multiple imputation then deletion).
+3. Gamma GLMs (log link) for mPFS, PPS and mOS, and a quasi-Poisson GLM for ORR, adjusted for subtype, line, publication year, treatment class and number of agents; trial-clustered SEs; Rubin's rules.
+4. Test whether wECOG loses information (equal-spacing test), test whether each association differs between PPS and mPFS (one model of both outcomes), check the shape of the association (with tests of departure from log-linearity and of a change of slope at 10%), translate the results into expected survival for different ECOG mixes, run robustness and within-trial analyses, and, as an exploratory analysis, test whether the associations differ by treatment class or number of agents.
+
+**How to run.** Place this file and the Excel file in the same folder and knit. Figures are written as 600 dpi JPG files to `ECOG_PPS_output/figures/` and tables as Word files to `ECOG_PPS_output/tables/`. The imputation is saved to `ECOG_PPS_output/imputation_mice.rds`; setting `reuse_imputation: true` reloads it instead of re-running mice. The knit also writes `model_estimates.rds` to the app folder (`TrialMix-MBC_app/`); it is the only input of the TrialMix-MBC shiny app, which then runs without this document, the dataset or the imputation. Runtime is a few minutes.
+
+# Setup
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(readxl); library(dplyr); library(tidyr); library(purrr); library(tibble)
+  library(stringr); library(forcats); library(mice); library(sandwich); library(splines)
+  library(ggplot2); library(patchwork); library(scales); library(ggrepel)
+  library(flextable); library(officer); library(ragg)
+})
+options(dplyr.summarise.inform = FALSE)
+set.seed(params$seed)
+# Table headers and labels use characters such as the "greater than or equal" sign; R must run in a UTF-8 locale
+# (the default for R >= 4.2 on Windows, macOS and Linux).
+if (!isTRUE(l10n_info()$`UTF-8`)) warning("R is not running in a UTF-8 locale; non-ASCII table headers may fail.")
+
+fig_dir <- file.path(params$out_dir, "figures")
+tab_dir <- file.path(params$out_dir, "tables")
+for (p in c(fig_dir, tab_dir)) dir.create(p, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r style}
+# Colors. Study palette, left to right (hex codes sampled from the palette image):
+# mPFS takes the left color (blue) and PPS the far-right color (coral); ORR and mOS stay neutral.
+# ECOG grades: soft green (fit) -> cream -> muted rose (less fit); see ecog_cols below.
+study_palette <- c(blue = "#6B91B7", teal = "#7BB4B3", sage = "#90B095",
+                   yellow = "#F1C87A", orange = "#F0AB69", coral = "#DC867E")
+col <- list(mPFS = unname(study_palette["blue"]), PPS = unname(study_palette["coral"]),
+            ORR = "#8c8c8c", mOS = "#191919",
+            ink = "#191919", ink2 = "#666666", grid = "#e7e7e7", axis = "#c2c2c2",
+            imputed = "#00b894")
+
+# Text placed on a colored fill takes whichever of white or dark ink contrasts more with it
+# (WCAG relative luminance), so labels stay legible on the lighter palette colors.
+contrast_ratio <- function(a, b) {
+  lum <- function(hex) {
+    v <- grDevices::col2rgb(hex)[, 1] / 255
+    v <- ifelse(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055)^2.4)
+    sum(c(0.2126, 0.7152, 0.0722) * v)
+  }
+  l <- sort(c(lum(a), lum(b)), decreasing = TRUE)
+  (l[1] + 0.05) / (l[2] + 0.05)
+}
+label_ink <- function(fill) if (contrast_ratio(fill, "#FFFFFF") >= contrast_ratio(fill, col$ink)) "#FFFFFF" else col$ink
+# Reference palette (exact hex codes), from pink (worse) to green (better).
+ref_palette <- c("#FCBABA", "#FFCCCB", "#FCF6E1", "#E4F2D5", "#CBE8BE", "#B1D9A3")
+# ECOG grades, from good to worse: deepest green (ECOG 0), cream (ECOG 1), deepest pink (ECOG >=2).
+ecog_cols <- c("ECOG 0" = ref_palette[6], "ECOG 1" = ref_palette[3], "ECOG \u22652" = ref_palette[1])
+# Shading of the composition plane (Figure 1A) by wECOG: 0 = all ECOG 0 (green), 1 = all ECOG 1 (cream),
+# 2 = all ECOG >=2 (rose).
+wecog_grad <- c("#C4E1BC", "#F4E6BA", "#E6B2B0")
+endpoint_cols <- c(ORR = col$ORR, mPFS = col$mPFS, PPS = col$PPS, mOS = col$mOS)
+
+theme_pps <- function(base_size = 10) {
+  theme_minimal(base_size = base_size, base_family = "Arial") +
+    theme(text = element_text(color = col$ink),
+          axis.text = element_text(color = col$ink2, size = rel(0.9)),
+          axis.title = element_text(color = col$ink2, size = rel(0.95)),
+          panel.grid.major = element_line(color = col$grid, linewidth = 0.3),
+          panel.grid.minor = element_blank(),
+          strip.text = element_text(face = "plain", color = col$ink2, hjust = 0, size = rel(0.9)),
+          plot.title = element_text(face = "bold", size = rel(1.1), hjust = 0),
+          plot.subtitle = element_text(color = col$ink2, hjust = 0, size = rel(0.9)),
+          plot.caption = element_text(color = col$ink2, hjust = 0, size = rel(0.8)),
+          plot.title.position = "plot", plot.caption.position = "plot",
+          legend.position = "top", legend.justification = "left",
+          legend.title = element_text(color = col$ink2, size = rel(0.9)),
+          legend.text = element_text(color = col$ink, size = rel(0.9)),
+          plot.tag = element_text(face = "bold", size = rel(1.2)),
+          plot.margin = margin(8, 12, 8, 8))
+}
+
+save_fig <- function(p, name, width, height, quality = 100) {
+  path <- file.path(fig_dir, paste0(name, ".jpg"))
+  ggsave(path, p, device = ragg::agg_jpeg, width = width, height = height, units = "in",
+         dpi = 600, quality = quality, bg = "white")
+  invisible(path)
+}
+
+# A confidence limit that rounds to 1.00 while the interval excludes 1 reads as if the interval reached 1.
+# near1 says how such a limit is printed:
+#   "exact"  with three decimals (0.996; more if three still round to 1): used in the tables;
+#   "side"   as the nearest two-decimal value on its own side of 1 (0.99 or 1.01): used in Figure 2 and in text;
+#   "round"  (the default) rounded as usual.
+# An interval that includes 1 is always rounded as usual, so a remaining "1.00" means that it includes 1.
+fmt_ratio <- function(est, lo, hi, d = 2, near1 = c("round", "exact", "side")) {
+  near1 <- match.arg(near1)
+  one <- sprintf("%.*f", d, 1)
+  fix <- near1 != "round" & (hi < 1 | lo > 1)          # only intervals that exclude 1 are touched
+  lim <- function(x) {
+    out <- sprintf("%.*f", d, x)
+    hit <- fix & out == one
+    if (near1 == "exact") for (i in which(hit)) {
+      k <- d + 1
+      while (k < 6 && sprintf("%.*f", k, x[i]) == sprintf("%.*f", k, 1)) k <- k + 1
+      out[i] <- sprintf("%.*f", k, x[i])
+    }
+    if (near1 == "side") out[hit] <- sprintf("%.*f", d, 1 + sign(x[hit] - 1) * 10^-d)
+    out
+  }
+  sprintf("%.*f (%s–%s)", d, est, lim(lo), lim(hi))
+}
+# Footnote for the tables in which a limit is printed with three decimals
+near1_note <- "Where an interval excludes 1 but one of its limits rounds to 1.00, that limit is given to three or more decimals."
+fmt_p <- function(p) ifelse(is.na(p), "", ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)))
+p_eq <- function(p) { s <- fmt_p(p); ifelse(startsWith(s, "<"), paste0("P < ", substring(s, 2)), paste0("P = ", s)) }   # "P = 0.123" or "P < 0.001"
+minus1 <- function(x) sub("^-", "\u2212", sprintf("%.1f", x))   # one decimal with a typographic minus
+fmt_signed <- function(x, d = 1) sub("^-", "−", sprintf("%+.*f", d, x))   # typographic minus sign
+fmt_n_pct <- function(n, d) sprintf("%d (%.1f%%)", as.integer(n), 100 * n / d)
+fmt_med_iqr <- function(x, d = 1) {
+  q <- quantile(x, c(0.5, 0.25, 0.75), na.rm = TRUE)
+  sprintf("%.*f (%.*f–%.*f)", d, q[1], d, q[2], d, q[3])
+}
+
+# Table style: the caption is the first row and the footnotes the last row of the table, each merged across
+# all columns, so caption, table and notes stay one table. Thin black rules sit only under the caption,
+# under the column headings and under the last data row (no line above the caption or below the notes).
+# Calibri 11 pt caption ("Table X." bold), 10 pt headings (bold) and body, 9 pt notes. A4 pages with
+# 2.54 cm margins; every table is fitted to the text width, so nothing runs into the margins.
+tab_font   <- "Calibri"
+text_width <- c(portrait = 21 / 2.54 - 2, landscape = 29.7 / 2.54 - 2)   # inches inside 1-inch margins
+
+fit_widths <- function(ft, df, max_w) {
+  # Natural width of each column: its widest body entry, or enough for its heading to take at most
+  # about two lines (and never less than the heading's longest word)
+  wb <- dim_pretty(ft, part = "body")$widths
+  longest_word <- function(s) { w <- strsplit(s, "\\s+")[[1]]; w[which.max(nchar(w))] }
+  hw <- set_header_labels(ft, values = setNames(as.list(vapply(names(df), longest_word, "")), names(df)))
+  w <- pmax(wb, dim_pretty(hw, part = "header")$widths, dim_pretty(ft, part = "header")$widths / 2) + 0.05
+  if (sum(w) > max_w) {     # too wide: cap the widest columns so the table fits; their text wraps
+    cap <- uniroot(function(cp) sum(pmin(w, cp)) - max_w, c(1e-3, max(w)))$root
+    w <- pmin(w, cap)
+  } else {                  # narrower than the page: widen all columns to fill the text width
+    w <- w * max_w / sum(w)
+  }
+  width(ft, j = seq_along(w), width = w, unit = "in")
+}
+
+make_ft <- function(df, caption, footer = NULL, landscape = FALSE) {
+  rule <- fp_border(color = "black", width = 0.5)
+  ft <- flextable(df) |>
+    font(fontname = tab_font, part = "all") |> fontsize(size = 10, part = "all") |>
+    bold(part = "header") |>
+    align(align = "center", part = "all") |> align(j = 1, align = "left", part = "all") |>
+    valign(valign = "center", part = "all") |>
+    padding(padding.top = 2, padding.bottom = 2, padding.left = 5, padding.right = 5, part = "all")
+  ft <- fit_widths(ft, df, text_width[[if (landscape) "landscape" else "portrait"]])
+  # Caption as the first row: "Table X." in bold, the rest regular
+  lab  <- regmatches(caption, regexpr("^Table S?[0-9]+\\.", caption))
+  rest <- substring(caption, nchar(lab) + 1)
+  ft <- add_header_lines(ft, values = caption, top = TRUE) |>
+    compose(i = 1, j = 1, part = "header",
+            value = as_paragraph(
+              as_chunk(lab,  props = fp_text_default(bold = TRUE,  font.family = tab_font, font.size = 11)),
+              as_chunk(rest, props = fp_text_default(bold = FALSE, font.family = tab_font, font.size = 11)))) |>
+    align(i = 1, align = "left", part = "header") |>
+    padding(i = 1, padding.top = 0, padding.bottom = 3, part = "header")
+  # Footnotes as the last row, one line per note
+  if (!is.null(footer)) {
+    ft <- add_footer_lines(ft, values = paste(footer, collapse = "\n")) |>
+      font(fontname = tab_font, part = "footer") |> fontsize(size = 9, part = "footer") |>
+      align(align = "left", part = "footer") |>
+      padding(padding.top = 4, padding.bottom = 0, padding.left = 5, padding.right = 5, part = "footer")
+  }
+  # Rules under the caption, under the column headings and under the last data row only
+  border_remove(ft) |>
+    hline(i = 1, part = "header", border = rule) |>
+    hline_bottom(part = "header", border = rule) |>
+    hline_bottom(part = "body", border = rule)
+}
+
+save_tab <- function(ft, name, landscape = FALSE) {
+  sect <- prop_section(page_size = page_size(orient = if (landscape) "landscape" else "portrait"),
+                       page_margins = page_mar(bottom = 1, top = 1, right = 1, left = 1,
+                                               header = 0.5, footer = 0.5, gutter = 0))
+  save_as_docx(ft, path = file.path(tab_dir, paste0(name, ".docx")), pr_section = sect)
+  invisible(ft)
+}
+```
+
+# Data
+
+```{r data}
+raw_full <- read_excel(params$data_file, sheet = "dataset_ecog")
+raw_pps  <- read_excel(params$data_file, sheet = "df_ecog_pps")
+anti_her2 <- c("Trastuzumab", "Lapatinib", "Neratinib", "Pertuzumab", "Afatinib")
+
+dat <- raw_full |>
+  mutate(
+    row_id   = row_number(),
+    # ECOG is reported as a full split whenever any category is given (percentages sum to 100),
+    # so a blank category in a reporting arm means 0%.
+    ECOG_obs = !is.na(ECOG_0) | !is.na(ECOG_1),
+    across(c(ECOG_0, ECOG_1, ECOG_2, ECOG_3), ~ if_else(ECOG_obs & is.na(.x), 0, .x)),
+    ORR_obs  = !is.na(ORR),
+    PPS_set  = !is.na(mPFS) & !is.na(mOS),
+    PPS      = mOS - mPFS,
+    Subtype  = factor(Subtype, levels = c("HR", "HER2", "TNBC", "Mixed")),
+    Line     = factor(Pretreated, levels = c("First-line", "Pretreated")),
+    Class    = factor(case_when(Therapy_H == "Chemo" ~ "Chemotherapy",
+                                Therapy_H == "Chemo-Tar" ~ "Chemo-targeted",
+                                Therapy_H == "Targeted" ~ "Targeted",
+                                Therapy_H %in% c("ET", "Tar-ET", "Chemo-ET") ~ "Endocrine-based"),
+                      levels = c("Chemotherapy", "Chemo-targeted", "Targeted", "Endocrine-based")),
+    Size3    = factor(case_when(Size == "1-Agent" ~ "1 agent", Size == "2-Agent" ~ "2 agents",
+                                Size %in% c("3-Agent", "4-Agent") ~ "3+ agents"),
+                      levels = c("1 agent", "2 agents", "3+ agents")),
+    antiHER2 = if_any(c(T1, T2, T3, T4), ~ str_trim(.x) %in% anti_her2),
+    Decade   = (Year - 2005) / 10,
+    Period   = cut(Year, breaks = c(-Inf, 2002, 2012, Inf),
+                   labels = c("Before 2003", "2003–2012", "2013–2022"))
+  )
+stopifnot(!anyNA(dat$Class), !anyNA(dat$Size3), all(dat$PPS[dat$PPS_set] > 0))
+
+# Check: the analyzed arms reproduce the df_ecog_pps sheet exactly (same rows, same order)
+chk_cols <- setdiff(names(raw_pps), "PPS")
+same_sheet <- isTRUE(all.equal(as.data.frame(raw_full[dat$PPS_set, chk_cols]),
+                               as.data.frame(raw_pps[, chk_cols]), check.attributes = FALSE)) &&
+  isTRUE(all.equal(raw_pps$PPS, raw_pps$mOS - raw_pps$mPFS))
+stopifnot(same_sheet)
+
+pps <- dat |> filter(PPS_set)
+n_full <- nrow(dat); n_pps <- nrow(pps)
+tibble(Set = c("Full dataset (dataset_ecog)", "Analyzed arms (mPFS and mOS reported)"), 
+       Arms = c(n_full, n_pps),
+       Trials = c(n_distinct(dat$PMID), n_distinct(pps$PMID)),
+       Patients = c(sum(dat$N, na.rm = TRUE), sum(pps$N, na.rm = TRUE)),
+       Years = c(paste(range(dat$Year), collapse = "–"), paste(range(pps$Year), collapse = "–")))
+```
+
+The `r n_pps` analyzed arms are identical to the `df_ecog_pps` sheet (`same_sheet` = `r same_sheet`). Across them, mPFS was `r fmt_med_iqr(pps$mPFS)` months, PPS `r fmt_med_iqr(pps$PPS)` and mOS `r fmt_med_iqr(pps$mOS)` (median and IQR across arms).
+
+## Cohort description (numbers quoted in the Results)
+
+```{r cohort}
+cohort <- list(
+  ORR_median_IQR      = fmt_med_iqr(pps$ORR),                         # reported values only
+  arm_size_median_IQR = fmt_med_iqr(pps$N, 0),
+  PPS_longer_than_mPFS = fmt_n_pct(sum(pps$PPS > pps$mPFS), n_pps),
+  median_PPS_share_of_mOS = sprintf("%.1f%%", 100 * median(pps$PPS / pps$mOS)),
+  subtype = table(pps$Subtype, useNA = "ifany"),
+  line    = table(pps$Line, useNA = "ifany"),
+  treatment_class = table(pps$Class),
+  agents  = table(pps$Size3),
+  design  = table(pps$Stratified)
+)
+cohort
+```
+
+Across the analyzed arms, ORR was `r cohort$ORR_median_IQR`% and arm size `r cohort$arm_size_median_IQR` patients (median and IQR). PPS exceeded mPFS in `r cohort$PPS_longer_than_mPFS` arms, and the median share of mOS lived after progression was `r cohort$median_PPS_share_of_mOS`.
+
+## Table S1. Characteristics of the analyzed arms
+
+```{r table-s1}
+# Subtype, line of therapy, treatment class, number of agents and trial design of the analyzed arms, as reported
+# (before imputation). Each block's counts add up to all analyzed arms.
+s1_block <- function(label, x, levels, names = levels) {
+  n <- vapply(levels, function(l) if (is.na(l)) sum(is.na(x)) else sum(x == l, na.rm = TRUE), numeric(1))
+  stopifnot(sum(n) == n_pps)
+  tibble(Characteristic = c(label, names), `Arms, n (%)` = c("", fmt_n_pct(n, n_pps)))
+}
+tabS1 <- bind_rows(
+  s1_block("Subtype", as.character(pps$Subtype), c("HR", "HER2", "TNBC", "Mixed", NA),
+           c("HR+", "HER2+", "Triple-negative", "Mixed", "Missing")),
+  s1_block("Line of therapy", as.character(pps$Line), c("First-line", "Pretreated", NA), c("First-line", "Pretreated", "Missing")),
+  s1_block("Treatment class", as.character(pps$Class), levels(pps$Class)),
+  s1_block("Number of agents", as.character(pps$Size3), levels(pps$Size3), c("One", "Two", "Three or more")),
+  s1_block("Trial design", pps$Stratified, c("Single-arm", "Stratified"), c("Single-arm", "Multi-arm")))
+tabS1
+
+grp <- which(tabS1$`Arms, n (%)` == "")      # block headings: bold; categories indented under them
+ftS1 <- make_ft(tabS1, caption = sprintf("Table S1. Characteristics of the %d analyzed arms", n_pps),
+                footer = c(sprintf("Numbers of arms with percentages of all %d analyzed arms, as reported in the trial publications (before imputation).", n_pps),
+                           "Mixed: arms with heterogeneous or non-separable receptor status. Endocrine-based: endocrine therapy alone or combined with a targeted agent or chemotherapy. Coding is described in Supplementary Methods S1.")) |>
+  bold(i = grp, j = 1, part = "body") |>
+  padding(i = setdiff(seq_len(nrow(tabS1)), grp), j = 1, padding.left = 15, part = "body")
+save_tab(ftS1, "Table_S1")
+ftS1
+```
+
+# ECOG reporting and the choice of fitness measure
+
+## Reporting patterns and the wECOG check
+
+```{r ecog-audit}
+pattern_of <- function(d) {
+  d |> mutate(Pattern = case_when(!ECOG_obs ~ "Not reported",
+                                  ECOG_2 + ECOG_3 == 0 ~ "Reported, ECOG 0–1 only",
+                                  TRUE ~ "Reported, includes ECOG ≥2"),
+              Pattern = factor(Pattern, levels = c("Reported, includes ECOG ≥2",
+                                                   "Reported, ECOG 0–1 only", "Not reported"))) |>
+    count(Pattern, .drop = FALSE)
+}
+audit <- full_join(pattern_of(dat) |> rename(full = n), pattern_of(pps) |> rename(analyzed = n), by = "Pattern") |>
+  mutate(`Full dataset` = fmt_n_pct(full, n_full), `Analyzed arms` = fmt_n_pct(analyzed, n_pps)) |>
+  select(Pattern, `Full dataset`, `Analyzed arms`)
+audit
+
+w_check <- dat |> filter(ECOG_obs) |>
+  summarize(arms = n(),
+            max_abs_diff_wECOG = max(abs((ECOG_1 + 2 * ECOG_2 + 3 * ECOG_3) / 100 - wECOG)),
+            max_abs_dev_sum100 = max(abs(ECOG_0 + ECOG_1 + ECOG_2 + ECOG_3 - 100)),
+            arms_with_ECOG3 = sum(ECOG_3 > 0))
+w_check
+```
+
+Every reporting arm gives the full split of ECOG grades (percentages sum to 100), so there are no arms with ECOG 0 and 1 combined. The stored wECOG equals (%ECOG 1 + 2 × %ECOG 2 + 3 × %ECOG 3)/100 in all `r w_check$arms` reporting arms. Missing ECOG is therefore all-or-nothing: an arm either reports the whole composition or none of it.
+
+## Pre-specified rule
+
+The rule was fixed before any outcome model was fitted: the ECOG percentages are the primary fitness measure unless fewer than 25% of arms with reported ECOG enrolled any ECOG ≥2 patients, or fewer than 5% enrolled 10% or more. In that case the two measures carry nearly the same information and wECOG stays primary.
+
+```{r rule}
+obs_pps <- pps |> filter(ECOG_obs) |> mutate(E2p = ECOG_2 + ECOG_3)
+rule <- obs_pps |>
+  summarize(arms_reported = n(), any_ECOG2 = sum(E2p > 0), ECOG2_10plus = sum(E2p >= 10),
+            ECOG2_20plus = sum(E2p >= 20)) |>
+  mutate(p_any = any_ECOG2 / arms_reported, p_10 = ECOG2_10plus / arms_reported)
+primary_measure <- if (rule$p_any >= 0.25 && rule$p_10 >= 0.05) "ECOG percentages" else "wECOG"
+rule
+cat("Primary fitness measure under the rule:", primary_measure, "\n")
+cat("Spearman rank correlation across reporting arms: wECOG vs %ECOG 1 =",
+    round(cor(obs_pps$wECOG, obs_pps$ECOG_1, method = "spearman"), 2),
+    "; wECOG vs %ECOG >=2 =", round(cor(obs_pps$wECOG, obs_pps$E2p, method = "spearman"), 2),
+    "; %ECOG 1 vs %ECOG >=2 =", round(cor(obs_pps$ECOG_1, obs_pps$E2p, method = "spearman"), 2), "\n")
+```
+
+```{r bootstrap-cis}
+# 95% CIs for descriptive statistics quoted in the text: 2,000 bootstrap samples of trials, drawn with replacement
+# so that the arms of a trial stay together; percentile limits; reported values only (no imputation).
+boot_trials <- function(df, stat, B = 2000, seed = params$seed) {
+  set.seed(seed)
+  idx <- split(seq_len(nrow(df)), as.character(df$PMID)); g <- names(idx)
+  do.call(rbind, lapply(seq_len(B), function(i) stat(df[unlist(idx[sample(g, replace = TRUE)], use.names = FALSE), ])))
+}
+# Correlations between the fitness measures are Spearman rank correlations: the ECOG >=2 share is strongly
+# right-skewed (a third of the arms have none) and a few arms with very high shares dominate Pearson's r.
+# Pearson coefficients are printed below for comparison; they are not quoted in the paper.
+cor_stat <- function(d, method = "spearman")
+  c(wECOG_vs_ECOG1 = cor(d$wECOG, d$ECOG_1, method = method), wECOG_vs_ECOG2 = cor(d$wECOG, d$E2p, method = method),
+    ECOG1_vs_ECOG2 = cor(d$ECOG_1, d$E2p, method = method))
+share_stat <- function(d) c(median_PPS_share_of_mOS = median(d$PPS / d$mOS))
+bt <- cbind(boot_trials(obs_pps, cor_stat), boot_trials(pps, share_stat))
+boot_ci <- tibble(statistic = colnames(bt), estimate = c(cor_stat(obs_pps), share_stat(pps)),
+                  lo = apply(bt, 2, quantile, 0.025), hi = apply(bt, 2, quantile, 0.975))
+boot_ci |> mutate(across(where(is.numeric), ~ round(.x, 3)))
+bt_pearson <- boot_trials(obs_pps, function(d) cor_stat(d, "pearson"))
+tibble(statistic = colnames(bt_pearson), pearson = cor_stat(obs_pps, "pearson"),
+       lo = apply(bt_pearson, 2, quantile, 0.025), hi = apply(bt_pearson, 2, quantile, 0.975)) |>
+  mutate(across(where(is.numeric), ~ round(.x, 3)))   # for comparison only
+bci <- function(s, d = 2, scale = 1) with(filter(boot_ci, statistic == s),
+                                          sprintf("%.*f, 95%% CI %s to %s", d, scale * estimate,
+                                                  sub("^-", "−", sprintf("%.*f", d, scale * lo)),
+                                                  sub("^-", "−", sprintf("%.*f", d, scale * hi))))
+```
+
+Of the `r rule$arms_reported` analyzed arms with reported ECOG, `r fmt_n_pct(rule$any_ECOG2, rule$arms_reported)` enrolled any ECOG ≥2 patients and `r fmt_n_pct(rule$ECOG2_10plus, rule$arms_reported)` enrolled 10% or more. The rule therefore selects **`r primary_measure`** as the primary measure. The two components are only weakly correlated (Spearman rₛ = `r bci("ECOG1_vs_ECOG2")`), so a model can separate them, and wECOG correlates about as closely with the ECOG ≥2 share (rₛ = `r bci("wECOG_vs_ECOG2")`) as with the ECOG 1 share (rₛ = `r bci("wECOG_vs_ECOG1")`).
+
+In the models, ECOG 1 and ECOG ≥2 enter together per 10 percentage points, with ECOG 0 as the reference. Each coefficient therefore describes replacing 10% of the arm's ECOG 0 patients with ECOG 1 (or ECOG ≥2) patients. ECOG 3 (present in `r w_check$arms_with_ECOG3` arms of the full dataset) is pooled with ECOG 2. wECOG is fitted in a separate model as the one-number summary.
+
+## Table 1. ECOG composition of arms reporting ECOG, overall and by publication period
+
+```{r table1}
+tab1_col <- function(d) {
+  o <- d |> filter(ECOG_obs) |> mutate(E2p = ECOG_2 + ECOG_3)
+  c(nrow(d) |> as.character(),
+    fmt_n_pct(nrow(o), nrow(d)),
+    fmt_med_iqr(o$ECOG_0), fmt_med_iqr(o$ECOG_1), fmt_med_iqr(o$E2p),
+    fmt_n_pct(sum(o$E2p > 0), nrow(o)), fmt_n_pct(sum(o$E2p >= 10), nrow(o)),
+    fmt_n_pct(sum(o$E2p >= 20), nrow(o)), fmt_med_iqr(o$wECOG, 2))
+}
+tab1 <- tibble(Characteristic = c("Arms, n", "ECOG distribution reported, n (%)",
+                                  "ECOG 0, % of patients", "ECOG 1, % of patients",
+                                  "ECOG ≥2, % of patients", "Any ECOG ≥2 patients enrolled, n (%)",
+                                  "ECOG ≥2 at 10% or more, n (%)", "ECOG ≥2 at 20% or more, n (%)",
+                                  "wECOG"),
+               `All arms` = tab1_col(pps))
+for (lv in levels(pps$Period)) tab1[[lv]] <- tab1_col(filter(pps, Period == lv))
+
+# P for trend across the three publication periods, for every row but the arm count. The periods are ordered and
+# the claim is a direction (populations became fitter), so trend tests are used rather than tests of any difference:
+# Jonckheere-Terpstra for the percentages and wECOG (skewed, shown as medians) and Cochran-Armitage for the counts
+# of arms. Arms of the same trial share its publication year and nearly the same ECOG mix, so each two-sided P comes
+# from 10,000 permutations of the period among trials, with the arms of a trial kept together.
+jt_z <- function(x, g, ties) {               # standardized Jonckheere-Terpstra, tie-corrected; z > 0: rises over time
+  n_i <- tabulate(g, 3); N <- sum(n_i); JT <- 0
+  for (a in 1:2) for (b in (a + 1):3) {
+    xa <- x[g == a]; xb <- x[g == b]
+    if (!length(xa) || !length(xb)) next
+    r <- rank(c(xa, xb))
+    JT <- JT + sum(r[-seq_along(xa)]) - length(xb) * (length(xb) + 1) / 2
+  }
+  t <- ties
+  V <- (N * (N - 1) * (2 * N + 5) - sum(n_i * (n_i - 1) * (2 * n_i + 5)) - sum(t * (t - 1) * (2 * t + 5))) / 72 +
+    sum(n_i * (n_i - 1) * (n_i - 2)) * sum(t * (t - 1) * (t - 2)) / (36 * N * (N - 1) * (N - 2)) +
+    sum(n_i * (n_i - 1)) * sum(t * (t - 1)) / (8 * N * (N - 1))
+  (JT - (N^2 - sum(n_i^2)) / 4) / sqrt(V)
+}
+ca_z <- function(y, g, ties = NULL, s = c(0, 1, 2)) {   # Cochran-Armitage for a 0/1 outcome; z > 0: rises over time
+  n_i <- tabulate(g, 3); y_i <- vapply(1:3, function(k) sum(y[g == k]), numeric(1))
+  N <- sum(n_i); p <- sum(y_i) / N
+  sum(s * (y_i - n_i * p)) / sqrt(p * (1 - p) * (sum(n_i * s^2) - sum(n_i * s)^2 / N))
+}
+trend_p <- function(value, period, trial, stat, B = 10000, seed = params$seed) {
+  value <- round(value, 6)                   # exact ties for values computed from percentages
+  g <- as.integer(period); first <- !duplicated(trial); tg <- g[first]; idx <- match(trial, trial[first])
+  ties <- as.numeric(table(value))
+  z <- stat(value, g, ties)
+  set.seed(seed)
+  zp <- vapply(seq_len(B), function(i) stat(value, sample(tg)[idx], ties), numeric(1))
+  c(z = z, p = (1 + sum(abs(zp) >= abs(z))) / (B + 1))
+}
+o1 <- pps |> filter(ECOG_obs) |> mutate(E2p = ECOG_2 + ECOG_3)
+trend1 <- rbind(trend_p(as.numeric(pps$ECOG_obs), pps$Period, pps$PMID, ca_z),
+                trend_p(o1$ECOG_0, o1$Period, o1$PMID, jt_z),
+                trend_p(o1$ECOG_1, o1$Period, o1$PMID, jt_z),
+                trend_p(o1$E2p, o1$Period, o1$PMID, jt_z),
+                trend_p(as.numeric(o1$E2p > 0), o1$Period, o1$PMID, ca_z),
+                trend_p(as.numeric(o1$E2p >= 10), o1$Period, o1$PMID, ca_z),
+                trend_p(as.numeric(o1$E2p >= 20), o1$Period, o1$PMID, ca_z),
+                trend_p(o1$wECOG, o1$Period, o1$PMID, jt_z))
+rownames(trend1) <- tab1$Characteristic[-1]
+round(trend1, 4)
+tab1$`P for trend` <- c("", fmt_p(trend1[, "p"]))
+tab1
+
+n_rep <- tapply(pps$ECOG_obs, pps$Period, sum)   # arms with reported ECOG, by period: the denominator of the ECOG >=2 counts
+ft1 <- make_ft(tab1, caption = "Table 1. ECOG composition of the 575 analyzed arms, overall and by publication period",
+               footer = c(sprintf("Percentages of patients and wECOG are shown as median (IQR) across arms with reported ECOG. Rows counting arms with ECOG ≥2 patients are percentages of the arms with reported ECOG (%d overall; %d, %d and %d by period), not of all arms.",
+                                  sum(n_rep), n_rep[1], n_rep[2], n_rep[3]),
+                          "wECOG = (%ECOG 1 + 2 × %ECOG 2 + 3 × %ECOG 3)/100, the mean ECOG grade of the arm. ECOG ≥2 includes ECOG 3.",
+                          "P for trend across the three periods: Jonckheere–Terpstra test (percentages, wECOG) or Cochran–Armitage test (counts of arms), two-sided, with P from 10,000 permutations of the period among trials so that the arms of a trial stay together."))
+save_tab(ft1, "Table_1")
+ft1
+```
+
+Across the three periods, the ECOG ≥2 share fell (Jonckheere–Terpstra `r p_eq(trend1[4, "p"])`) and so did wECOG (`r p_eq(trend1[8, "p"])`), the ECOG 0 share rose (`r p_eq(trend1[2, "p"])`) and the ECOG 1 share did not change (`r p_eq(trend1[3, "p"])`).
+
+## Figure 1. ECOG composition (ternary plot) and trends over publication time ECOG
+
+```{r figure1, fig.width = 10.5, fig.height = 5.6}
+# Panel A keeps a true 1:1 scale (coord_equal), so its panel shape is fixed by its axis ranges plus the
+# expansion. Panels B and C share the right-hand column, B above C.
+xA <- c(0, 100); yA <- c(0, 75); padA <- c(1, 2)            # axis limits and expansion (lower, upper)
+
+# Panel A: each arm placed by %ECOG 1 (x) and %ECOG >=2 (y); %ECOG 0 is the remainder.
+# Gray lines join compositions with the same mean grade (ECOG >=2 counted as 2); the plane is shaded by that
+# mean grade (wECOG) from green (fitter) to rose (less fit). Only feasible mixes (ECOG 1 + ECOG >=2 <= 100%) are shaded.
+plane_res <- 0.2
+plane_bg <- expand.grid(x = seq(0, 100, plane_res), y = seq(0, 75, plane_res)) |>
+  filter(x + y <= 100 + plane_res / 2) |>
+  mutate(w = (x + 2 * y) / 100)
+iso <- tibble(w = c(0.25, 0.5, 0.75, 1, 1.25)) |>
+  mutate(x0 = if_else(w <= 1, 100 * w, 200 - 100 * w), y0 = if_else(w <= 1, 0, 100 * w - 100),
+         x1 = 0, y1 = 50 * w, lx = 2, ly = (100 * w - 2) / 2, lab = sprintf("%.2f", w))
+# Three example mixes on the wECOG 0.50 line (open circles). lx and ly give where each label starts;
+# "60/30/10" starts further left than the others so that it covers fewer arms.
+examples <- tibble(lab = c("60/30/10", "50/50/0", "70/10/20"), x = c(30, 50, 10), y = c(10, 0, 20),
+                   lx = x + c(-3, 4, 4), ly = y + 3.5)
+# The labels have no background box, so the arms behind them stay visible. A thin white outline keeps the
+# text legible on top of the arms: each label is drawn 16 times in white, shifted by halo_r (in axis units)
+# around a circle, under the label in ink (the effect of the shadowtext package, without the dependency).
+halo_r <- 0.22
+halo <- expand_grid(examples, a = seq(0, 2 * pi, length.out = 17)[-1]) |>
+  mutate(hx = lx + halo_r * cos(a), hy = ly + halo_r * sin(a))
+angle_iso <- atan(-0.5) * 180 / pi
+
+# Places a legend inside the plot area: pos gives its position and just its anchor, both as fractions of
+# the plot area (ggplot2 3.5.0 moved these settings to legend.position.inside and legend.justification.inside).
+legend_at <- function(pos, just) {
+  if (utils::packageVersion("ggplot2") >= "3.5.0")
+    theme(legend.position = "inside", legend.position.inside = pos, legend.justification.inside = just)
+  else theme(legend.position = pos, legend.justification = just)
+}
+stopifnot(max(obs_pps$E2p) <= yA[2])   # every arm lies inside panel A
+pA <- ggplot() +
+  geom_raster(data = plane_bg, aes(x = x, y = y, fill = w)) +
+  scale_fill_gradientn(colors = wecog_grad, values = c(0, 0.5, 1), limits = c(0, 2),
+                       breaks = seq(0, 2, 0.5), name = "wECOG (mean ECOG grade)",
+                       guide = guide_colorbar(barwidth = unit(4.2, "cm"), barheight = unit(0.25, "cm"),
+                                               title.vjust = 0.9, ticks = FALSE)) +
+  geom_segment(data = iso, aes(x = x0, y = y0, xend = x1, yend = y1), color = "#9a9a9a", linewidth = 0.35) +
+  annotate("segment", x = 25, y = 75, xend = 100, yend = 0, color = "#9a9a9a", linewidth = 0.6) +
+  annotate("text", x = 64, y = 41, label = "No ECOG 0 patients", angle = -45, size = 2.7,
+           color = col$ink2, vjust = -0.5, family = "Arial") +
+  geom_text(data = filter(iso, w <= 1.25), aes(x = lx, y = ly, label = lab), angle = angle_iso,
+            hjust = 0, vjust = -0.45, size = 2.6, color = col$ink2, family = "Arial") +
+  geom_point(data = obs_pps, aes(x = ECOG_1, y = E2p), color = "#3d3d3d", alpha = 0.5, size = 1.3, stroke = 0) +
+  geom_point(data = examples, aes(x, y), shape = 21, fill = "white", color = col$ink, size = 2.6, stroke = 0.9) +
+  geom_text(data = halo, aes(hx, hy, label = lab), hjust = 0, size = 2.8, color = "white", family = "Arial") +
+  geom_text(data = examples, aes(lx, ly, label = lab), hjust = 0, size = 2.8, color = col$ink, family = "Arial") +
+  # Key for the open circles, in the empty corner; its text ends below the right end of the color bar
+  annotate("point", x = 52.45, y = 77, shape = 21, fill = "white", color = col$ink, size = 2.6, stroke = 0.9) +
+  annotate("text", x = 85.6, y = 77, label = "Mixes with wECOG 0.50", hjust = 1, size = 2.8, color = col$ink,
+           family = "Arial") +
+  scale_x_continuous(breaks = seq(0, 100, 20), limits = xA, expand = expansion(add = padA)) +
+  # The upper limit takes in the top padding (same visible range), so the keys can sit above y = 75
+  scale_y_continuous(breaks = seq(0, 75, 25), limits = yA + c(0, padA[2]), expand = expansion(add = c(padA[1], 0))) +
+  coord_equal(clip = "off") +
+  labs(x = "ECOG 1 (% of patients)", y = "ECOG ≥2 (% of patients)") +
+  theme_pps() + theme(panel.grid.major = element_blank(), legend.direction = "horizontal") +
+  # Color key just above the plot area; its bar ends where the key for the open circles ends (x = 85.6).
+  # The position is set for the 10.5 x 5.6 in figure.
+  legend_at(c(0.8546, 1.0133), c(1, 0))
+
+# Panels B and C: change over publication time, B above C on one time axis.
+# B: mean shares of ECOG 0, ECOG 1 and ECOG >=2 patients in the arms with reported ECOG.
+# C: mean mOS, PPS and mPFS in all analyzed arms.
+# In both panels
+#   points      = means per publication period (point area follows the number of arms, given on the top axis);
+#   solid line  = smoothed mean: a natural cubic spline of publication year with one interior knot at the median
+#                 year, fitted to the arms (not to the period means); shares by a linear model, survival by a
+#                 gamma GLM with log link;
+#   band        = pointwise 95% CI of the smoothed mean, from trial-clustered SEs (as in the outcome models);
+#   dashed line = linear trend across the arms (log-linear for survival), that is, the average change per decade.
+#                 The changes per decade are not printed in the panels; fig1_trends below lists them.
+period_years <- 5                               # width of the publication periods behind the points
+yr_rng <- range(pps$Year); yr_grid <- seq(yr_rng[1], yr_rng[2], by = 0.25)
+stopifnot(identical(range(obs_pps$Year), yr_rng), isTRUE(all.equal(pps$Decade, (pps$Year - 2005) / 10)))
+# Periods are counted back from the last publication year. Where the years do not divide evenly (30 years
+# into 4-year periods), the first period takes the extra years, because the earliest years have the fewest arms.
+period_starts <- rev(seq(yr_rng[2] - period_years + 1, yr_rng[1], by = -period_years)); period_starts[1] <- yr_rng[1]
+period_ends <- c(period_starts[-1] - 1, yr_rng[2])
+
+period_means <- function(d, vars) {                    # vars: series label = column name
+  d |> mutate(k = findInterval(Year, period_starts)) |>
+    group_by(k) |> summarize(n = n(), across(all_of(unname(vars)), mean)) |>
+    rename(all_of(vars)) |>
+    mutate(start = period_starts[k], end = period_ends[k], mid = (start + end) / 2) |> select(-k) |>
+    pivot_longer(all_of(names(vars)), names_to = "series", values_to = "value") |>
+    mutate(series = factor(series, levels = names(vars)))
+}
+trend_fit <- function(d, vars, family) {               # per series: smoothed mean, linear trend, change per decade
+  knot <- median(d$Year); bk <- range(d$Year); G <- n_distinct(d$PMID); tq <- qt(0.975, G - 1)
+  X <- cbind(1, ns(yr_grid, knots = knot, Boundary.knots = bk)); inv <- family$linkinv
+  one <- function(v) {
+    d$.y <- d[[v]]
+    fs <- glm(.y ~ ns(Year, knots = knot, Boundary.knots = bk), family = family, data = d)
+    eta <- drop(X %*% coef(fs))
+    se <- sqrt(rowSums((X %*% sandwich::vcovCL(fs, cluster = d$PMID, type = "HC0")) * X))
+    fl <- glm(.y ~ Decade, family = family, data = d)
+    b <- coef(fl)[["Decade"]]
+    sb <- sqrt(sandwich::vcovCL(fl, cluster = d$PMID, type = "HC0")["Decade", "Decade"])
+    list(smooth = tibble(Year = yr_grid, est = inv(eta), lo = inv(eta - tq * se), hi = inv(eta + tq * se)),
+         line = tibble(Year = yr_grid, est = inv(coef(fl)[[1]] + b * (yr_grid - 2005) / 10)),
+         slope = tibble(est = b, lo = b - tq * sb, hi = b + tq * sb, p = 2 * pt(-abs(b / sb), G - 1)))
+  }
+  f <- lapply(vars, one)
+  pick <- function(k) bind_rows(lapply(f, `[[`, k), .id = "series") |>
+    mutate(series = factor(series, levels = names(vars)))
+  list(smooth = pick("smooth"), line = pick("line"), slope = pick("slope"), arms = nrow(d), trials = G)
+}
+varsB <- c("ECOG 0" = "ECOG_0", "ECOG 1" = "ECOG_1", "ECOG ≥2" = "E2p")
+varsC <- c("mOS" = "mOS", "PPS" = "PPS", "mPFS" = "mPFS")
+stopifnot(max(abs(obs_pps$ECOG_0 + obs_pps$ECOG_1 + obs_pps$E2p - 100)) < 0.6)   # the three shares sum to 100%
+trB <- trend_fit(obs_pps, varsB, gaussian());      ptsB <- period_means(obs_pps, varsB)
+trC <- trend_fit(pps, varsC, Gamma(link = "log")); ptsC <- period_means(pps, varsC)
+n_max <- max(ptsB$n, ptsC$n)                        # one size scale for both panels
+
+# Colors. Each series has a base color: the ECOG shares need darker colors than the fills of ecog_cols, and survival
+# keeps the endpoint colors. In both panels the smoothed means and the points are drawn 20% lighter than the base
+# color, and the dashed trends, drawn over the curves, keep it: a trend then shows even where it runs along its
+# curve. The series names at the line ends also keep the base color, and each band is the base color at low
+# opacity. ECOG >=2 is the exception: its curve, points and name are #CC6699 and its band is that color at 30%
+# opacity (#EFD1E0 on white). Its base color, #BF4080, is the one that gives #CC6699 when lightened by 20%.
+# In C, the mOS curve and points are lightened by a further 30% (#7E7E7E), so that its black dashed trend and
+# name stand out; its band keeps the base color.
+ecog_line_cols <- c("ECOG 0" = "#4F9642", "ECOG 1" = "#C6A244", "ECOG ≥2" = "#BF4080")
+key_pts <- sprintf("Mean per %d-year period", period_years); key_smooth <- "Smoothed mean (95% CI)"; key_line <- "Linear trend"
+smooth_lw <- 0.684                                     # line width of the smoothed mean (the dashed trend is 0.4)
+# Mixes colors with white: lighten(x, 0.2) gives the color that x has at 80% opacity on white.
+lighten <- function(x, by) { m <- grDevices::col2rgb(x); setNames(grDevices::rgb(t(round(m + (255 - m) * by)), maxColorValue = 255), names(x)) }
+
+# cols are the base colors, which the dashed trends use. mark_cols, text_cols and band_cols give the colors of
+# the smoothed means and points, of the series names, and of the bands where they differ from cols.
+# end_nudge moves the series names at the line ends apart.
+trend_panel <- function(tf, pts, cols, y_title, y_lim, y_breaks, y_labels, end_nudge = NULL, band_alpha = 0.17,
+                        x_text = TRUE, key = TRUE, mark_cols = cols, text_cols = cols, band_cols = cols) {
+  ends <- tf$smooth |> filter(Year == max(Year)) |> transmute(series, y = est)
+  if (!is.null(end_nudge)) ends$y <- ends$y + end_nudge[as.character(ends$series)]
+  n_ax <- pts |> distinct(mid, n) |> arrange(mid) |>
+    mutate(lab = if_else(row_number() == 1, paste0("n = ", n), as.character(n)))
+  marks <- function(x) paste(x, "(marks)")              # color keys of the smooth lines and points,
+  texts <- function(x) paste(x, "(text)")               # and of the series names
+  alphas <- if (length(band_alpha) == 1) setNames(rep(band_alpha, length(cols)), names(cols)) else band_alpha
+  ggplot() +
+    geom_ribbon(data = tf$smooth, aes(Year, ymin = lo, ymax = hi, fill = series, alpha = series)) +
+    geom_line(data = tf$smooth, aes(Year, est, color = marks(series), linetype = key_smooth), linewidth = smooth_lw) +
+    geom_line(data = tf$line, aes(Year, est, color = series, linetype = key_line), linewidth = 0.4) +   # over the curve, so it shows where the two run together
+    geom_point(data = pts, aes(mid, value, color = marks(series), size = n, shape = key_pts), stroke = 0) +
+    geom_text(data = ends, aes(max(yr_grid) + 0.8, y, label = series, color = texts(series)), hjust = 0, size = 2.9,
+              family = "Arial") +
+    scale_color_manual(values = c(cols, setNames(mark_cols[names(cols)], marks(names(cols))),
+                                  setNames(text_cols[names(cols)], texts(names(cols)))), guide = "none") +
+    scale_fill_manual(values = band_cols, guide = "none") +
+    scale_alpha_manual(values = alphas, guide = "none") +
+    scale_size_area(max_size = 3.4, limits = c(0, n_max), guide = "none") +
+    scale_shape_manual(name = NULL, values = setNames(16, key_pts),
+                       guide = if (key) guide_legend(order = 1, override.aes = list(color = col$ink2, size = 2.4)) else "none") +
+    scale_linetype_manual(name = NULL, values = setNames(c("solid", "22"), c(key_smooth, key_line)),
+                          breaks = c(key_smooth, key_line),
+                          guide = if (key) guide_legend(order = 2, override.aes = list(color = col$ink2, linewidth = c(smooth_lw, 0.4))) else "none") +
+    scale_x_continuous(breaks = seq(1995, 2020, 5),
+                       sec.axis = dup_axis(breaks = n_ax$mid, labels = n_ax$lab, name = NULL)) +   # arms per period
+    scale_y_continuous(breaks = y_breaks, labels = y_labels) +
+    coord_cartesian(xlim = range(yr_grid) + c(-0.6, 0.6), ylim = y_lim, expand = FALSE, clip = "off") +
+    labs(x = if (x_text) "Publication year" else NULL, y = y_title) +
+    theme_pps() +
+    theme(panel.grid.major.x = element_blank(),
+          legend.key.width = unit(16, "pt"), legend.key.height = unit(9, "pt"), legend.spacing.x = unit(2, "pt"),
+          legend.margin = margin(0, 0, 0, 0), legend.box.margin = margin(0, 0, -4, -6),
+          legend.text = element_text(size = rel(0.82), margin = margin(r = 5)),
+          axis.text.x.top = element_text(size = rel(0.78), color = col$ink2, margin = margin(b = 1)),
+          axis.ticks.x.top = element_blank(),
+          axis.text.x.bottom = if (x_text) element_text() else element_blank(),
+          plot.margin = margin(8, 46, 8, 8))                                      # room for the series names
+}
+ecog_mark_cols <- lighten(ecog_line_cols, 0.2)                                        # curves and points
+ecog_text_cols <- replace(ecog_line_cols, "ECOG ≥2", ecog_mark_cols[["ECOG ≥2"]])     # series names and bands
+stopifnot(ecog_mark_cols[["ECOG ≥2"]] == "#CC6699")
+pB <- trend_panel(trB, ptsB, ecog_line_cols, "Mean share of patients", c(0, 62), seq(0, 60, 20), function(x) paste0(x, "%"),
+                  end_nudge = c("ECOG 0" = 1.6, "ECOG 1" = -1.6, "ECOG ≥2" = 0), x_text = FALSE,
+                  mark_cols = ecog_mark_cols, text_cols = ecog_text_cols, band_cols = ecog_text_cols,
+                  band_alpha = c("ECOG 0" = 0.17, "ECOG 1" = 0.17, "ECOG ≥2" = 0.30))
+c_mark_cols <- lighten(unlist(col[names(varsC)]), 0.2)                             # curves and points, as in B
+c_mark_cols["mOS"] <- lighten(c_mark_cols["mOS"], 0.3)                              # mOS a further 30% lighter
+stopifnot(c_mark_cols[["mOS"]] == "#7E7E7E")
+pC <- trend_panel(trC, ptsC, unlist(col[names(varsC)]), "Mean across arms (months)", c(0, 31), seq(0, 30, 10), waiver(),
+                  band_alpha = c(mOS = 0.11, PPS = 0.2, mPFS = 0.2), key = FALSE,
+                  mark_cols = c_mark_cols)
+
+fig1 <- pA + (pB / pC + plot_layout(heights = c(1.08, 1))) + plot_layout(widths = c(1.1, 1)) +
+  plot_annotation(tag_levels = "A")
+save_fig(fig1, "Figure_1", 10.5, 5.6)
+fig1
+
+# The values drawn in panels B and C
+fig1_points <- bind_rows(B = ptsB, C = ptsC, .id = "panel") |>
+  mutate(period = sprintf("%d–%d", start, end)) |>
+  select(panel, period, arms = n, series, value) |> pivot_wider(names_from = series, values_from = value)
+fig1_trends <- bind_rows(
+  B = trB$slope |> transmute(series, unit = "percentage points per decade", est, lo, hi, p),
+  C = trC$slope |> transmute(series, unit = "ratio of means per decade (unadjusted)", est = exp(est), lo = exp(lo), hi = exp(hi), p),
+  .id = "panel")
+fig1_points |> mutate(across(where(is.double), ~ round(.x, 1))) |> as.data.frame()
+fig1_trends |> mutate(across(c(est, lo, hi), ~ round(.x, 2)), p = signif(p, 2)) |> as.data.frame()
+```
+
+**Figure 1. ECOG composition of phase II metastatic breast cancer trial arms and trends over publication time.** (A) Ternary composition plot (right-angled form) for the `r nrow(obs_pps)` of the `r n_pps` analyzed arms with reported ECOG. Each point is an arm, placed by its percentage of ECOG 1 patients (x-axis) and ECOG ≥2 patients (y-axis); the remainder are ECOG 0, and the diagonal boundary marks arms with no ECOG 0 patients. Shading shows wECOG (the mean ECOG grade; on this plot ECOG ≥2 counts as 2), from green (fitter) to rose (less fit), and thin gray lines join compositions with equal wECOG (each labeled with its wECOG value). Open circles mark three ECOG 0/1/≥2 mixes (60/30/10, 50/50/0 and 70/10/20) that lie on the same gray line (wECOG 0.50) but differ in their share of ECOG ≥2 patients. (B) Mean share of ECOG 0, ECOG 1 and ECOG ≥2 patients by publication year in the `r nrow(obs_pps)` arms with reported ECOG. (C) Mean mOS, PPS and mPFS by publication year in all `r n_pps` analyzed arms. In B and C, points are means across arms for `r xfun::n2w(period_years)`-year publication periods (`r sprintf("%d–%d to %d–%d", period_starts[1], period_ends[1], tail(period_starts, 1), tail(period_ends, 1))`), with point area proportional to the number of arms (n, above each panel). Solid lines are smoothed means, from a natural cubic spline of publication year fitted to the individual arms, and shaded bands are their pointwise 95% CIs (trial-clustered standard errors). Dashed lines are linear trends across arms (log-linear in C) and show the average change per decade; those in C are unadjusted (adjusted ratios in Table S5).
+
+# Multiple imputation on the full dataset
+
+## Missing data
+
+```{r missing}
+miss_n <- function(x) sum(is.na(x))
+tabS2 <- tibble(
+  Variable = c("ORR", "ECOG composition (%ECOG 1, 2, 3; gives wECOG)", "Subtype", "Line of therapy",
+               "Arm size (N)", "Median age", "mPFS", "mOS"),
+  full = c(miss_n(dat$ORR), sum(!dat$ECOG_obs), miss_n(dat$Subtype), miss_n(dat$Line), miss_n(dat$N),
+           miss_n(dat$Age), miss_n(dat$mPFS), miss_n(dat$mOS)),
+  analyzed = c(miss_n(pps$ORR), sum(!pps$ECOG_obs), miss_n(pps$Subtype), miss_n(pps$Line), miss_n(pps$N),
+               miss_n(pps$Age), 0, 0),
+  Method = c("Predictive mean matching", "Multivariate predictive mean matching (whole composition from one donor)",
+             "Polytomous logistic regression", "Logistic regression", "Predictive mean matching (log N)",
+             "Predictive mean matching", "Predictive mean matching (log scale)", "Predictive mean matching (log scale)"),
+  Role = c("Covariate in sensitivity analysis; outcome (observed values only)", "Exposure", "Covariate",
+           "Covariate", "Weights in sensitivity analysis", "Covariate in sensitivity analysis",
+           "Auxiliary only: arms without both outcomes are deleted after imputation",
+           "Auxiliary only: arms without both outcomes are deleted after imputation")) |>
+  mutate(`Missing, full dataset (n = 1,087)` = fmt_n_pct(full, n_full),
+         `Missing, analyzed arms (n = 575)` = fmt_n_pct(analyzed, n_pps)) |>
+  select(Variable, `Missing, full dataset (n = 1,087)`, `Missing, analyzed arms (n = 575)`, Method, Role)
+ftS2 <- make_ft(tabS2, landscape = TRUE, caption = "Table S2. Missing data and imputation methods",
+                footer = c(sprintf("mice, %d imputations, %d iterations, seed %d, on all 1,087 arms. log PPS entered as a passive variable. Complete auxiliary variables: publication year, treatment class, number of agents, design, TTP-based endpoint and any anti-HER2 agent in the regimen.",
+                                   params$m, params$maxit, params$seed),
+                           "Analyses use the 575 arms with both mPFS and mOS reported (multiple imputation then deletion); imputed mPFS and mOS values are never analyzed."))
+save_tab(ftS2, "Table_S2", landscape = TRUE)
+ftS2
+```
+
+## Imputation model
+
+The ECOG percentages are imputed as one block by multivariate predictive mean matching: each arm without reported ECOG receives the complete composition of a donor arm, so every imputed composition is a real one that sums to 100, and wECOG follows from it. mice's built-in `mpmm` method uses every other column as a predictor and cannot handle factors, so a thin wrapper passes it only the numeric predictors selected in the predictor matrix (dummy codes of subtype and line are kept up to date as passive variables).
+
+```{r mice-setup}
+# Multivariate PMM restricted to the numeric predictors chosen in the predictor matrix
+mice.impute.mpmmnum <- function(data, format = "imputes", type, ...) {
+  block_vars <- names(data)[colSums(is.na(data)) > 0]
+  pred_vars  <- names(type)[type == 1 & !(names(type) %in% block_vars)]
+  pred_vars  <- pred_vars[vapply(data[pred_vars], is.numeric, logical(1))]
+  res <- mice:::mpmm.impute(data[, c(block_vars, pred_vars), drop = FALSE])
+  out <- data; out[block_vars] <- res[block_vars]
+  mice:::single2imputes(out, is.na(data))
+}
+assign("mice.impute.mpmmnum", mice.impute.mpmmnum, envir = globalenv())  # mice looks methods up by name
+
+imp_data <- dat |>
+  transmute(ORR, Subtype, Line,
+            s_HER2 = as.numeric(Subtype == "HER2"), s_TNBC = as.numeric(Subtype == "TNBC"),
+            s_Mixed = as.numeric(Subtype == "Mixed"), l_Pre = as.numeric(Line == "Pretreated"),
+            logN = log(N), Age, lmPFS = log(mPFS), lmOS = log(mOS), lPPS = log(PPS),
+            E1 = if_else(ECOG_obs, ECOG_1, NA_real_), E2 = if_else(ECOG_obs, ECOG_2, NA_real_),
+            E3 = if_else(ECOG_obs, ECOG_3, NA_real_),
+            Year,
+            c_ChemoTar = as.numeric(Class == "Chemo-targeted"), c_Targeted = as.numeric(Class == "Targeted"),
+            c_Endo = as.numeric(Class == "Endocrine-based"),
+            a_2 = as.numeric(Size3 == "2 agents"), a_3p = as.numeric(Size3 == "3+ agents"),
+            d_Strat = as.numeric(Stratified == "Stratified"), d_TTP = as.numeric(TTP == "Yes"),
+            d_antiHER2 = as.numeric(antiHER2)) |>
+  as.data.frame()
+
+passive_dummies <- c("s_HER2", "s_TNBC", "s_Mixed", "l_Pre")
+blk <- make.blocks(list("ORR", "Subtype", "Line", "s_HER2", "s_TNBC", "s_Mixed", "l_Pre",
+                        "logN", "Age", "lmPFS", "lmOS", "lPPS", ECOG = c("E1", "E2", "E3")))
+meth <- make.method(imp_data, blocks = blk)
+meth[c("ORR", "logN", "Age", "lmPFS", "lmOS")] <- "pmm"
+meth["Subtype"] <- "polyreg"; meth["Line"] <- "logreg"; meth["ECOG"] <- "mpmmnum"
+meth["s_HER2"]  <- "~ I(as.numeric(Subtype == 'HER2'))"
+meth["s_TNBC"]  <- "~ I(as.numeric(Subtype == 'TNBC'))"
+meth["s_Mixed"] <- "~ I(as.numeric(Subtype == 'Mixed'))"
+meth["l_Pre"]   <- "~ I(as.numeric(Line == 'Pretreated'))"
+meth["lPPS"]    <- "~ I(log(pmax(exp(lmOS) - exp(lmPFS), 0.5)))"   # floor only matters for deleted arms
+
+pred <- make.predictorMatrix(imp_data, blocks = blk)
+pred[, passive_dummies] <- 0                              # univariate models use the factors
+pred["ECOG", c("Subtype", "Line")] <- 0                   # the ECOG block uses their numeric dummies
+pred["ECOG", passive_dummies] <- 1
+pred["ECOG", c("E1", "E2", "E3")] <- 0
+pred[c("lmPFS", "lmOS"), "lPPS"] <- 0                     # lPPS is a function of these two
+pred[c(passive_dummies, "lPPS"), ] <- 0
+meth[meth != ""]
+```
+
+```{r mice-run}
+imp_file <- file.path(params$out_dir, "imputation_mice.rds")
+if (isTRUE(params$reuse_imputation) && file.exists(imp_file)) {
+  imp <- readRDS(imp_file)
+} else {
+  imp <- mice(imp_data, m = params$m, maxit = params$maxit, blocks = blk, method = meth,
+              predictorMatrix = pred, seed = params$seed, printFlag = FALSE)
+  saveRDS(imp, imp_file)
+}
+imp$loggedEvents
+```
+
+## Diagnostics
+
+```{r imp-diagnostics, fig.width = 10, fig.height = 6.5}
+long_all <- complete(imp, action = "long") |> as_tibble() |>
+  mutate(row_id = as.integer(.id)) |>
+  left_join(dat |> select(row_id, ECOG_obs, ORR_obs, Subtype_obs = Subtype), by = "row_id") |>
+  mutate(E2p = E2 + E3)
+
+# Every imputed composition must be a complete, real composition from a donor arm
+obs_comp <- with(filter(dat, ECOG_obs), paste(ECOG_1, ECOG_2, ECOG_3))
+imp_comp <- with(filter(long_all, !ECOG_obs), paste(E1, E2, E3))
+stopifnot(all(imp_comp %in% obs_comp), all(long_all$E1 + long_all$E2 + long_all$E3 <= 100 + 1e-8))
+
+# Figure S1 checks the imputation itself on all 1,087 arms, as imputed: observed values once, imputed values
+# pooled over the imputations. Both curves of a panel use the same smoothing bandwidth, the larger of their two
+# default bandwidths: R's default narrows as the number of values grows, and the imputed curve pools 20 values per
+# arm, so with its own default its peaks would be drawn taller for that reason alone; taking the larger of the two
+# also keeps a curve built from few arms (ORR) from being drawn as a row of bumps.
+# Each panel's subtitle gives how many of the 575 analyzed arms had the value imputed.
+n_imp <- c(ECOG = sum(!pps$ECOG_obs), ORR = sum(!pps$ORR_obs), Subtype = sum(is.na(pps$Subtype)))
+n_imp
+imp_lab <- function(n) sprintf("Imputed: %d of %d analyzed arms (%.1f%%)", n, n_pps, 100 * n / n_pps)
+
+dens_panel <- function(var, obs_flag, xlab, n, legend = FALSE) {
+  df <- bind_rows(long_all |> filter(.imp == 1, .data[[obs_flag]]) |> transmute(value = .data[[var]], src = "Observed"),
+                  long_all |> filter(!.data[[obs_flag]]) |> transmute(value = .data[[var]], src = "Imputed")) |>
+    mutate(src = factor(src, levels = c("Observed", "Imputed")))
+  bw_shared <- max(tapply(df$value, df$src, bw.nrd0))   # one bandwidth for both curves
+  ggplot(df, aes(value, color = src)) +
+    geom_density(linewidth = 0.8, bw = bw_shared, adjust = 1.1, key_glyph = "path") +
+    scale_color_manual(values = c(Observed = col$ink2, Imputed = col$imputed), name = NULL) +
+    labs(subtitle = imp_lab(n), x = xlab, y = "Density") + theme_pps(9) +
+    if (legend) theme(legend.position = c(0.98, 0.97), legend.justification = c(1, 1)) else theme(legend.position = "none")
+}
+s1a <- dens_panel("E2p", "ECOG_obs", "ECOG \u22652 (% of patients)", n_imp[["ECOG"]], legend = TRUE)   # key in its empty top right
+s1b <- dens_panel("E1", "ECOG_obs", "ECOG 1 (% of patients)", n_imp[["ECOG"]])   # same arms: one composition
+s1c <- dens_panel("ORR", "ORR_obs", "ORR (%)", n_imp[["ORR"]])
+sub_df <- bind_rows(dat |> filter(!is.na(Subtype)) |> count(Subtype) |> mutate(src = "Observed"),
+                    long_all |> filter(is.na(Subtype_obs)) |> count(Subtype) |> mutate(src = "Imputed")) |>
+  group_by(src) |> mutate(prop = n / sum(n)) |> ungroup() |> mutate(src = factor(src, levels = c("Observed", "Imputed")))
+s1d <- ggplot(sub_df, aes(Subtype, prop, fill = src)) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.66, color = "white", linewidth = 0.4) +
+  scale_fill_manual(values = c(Observed = col$ink2, Imputed = col$imputed), guide = "none") +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  labs(subtitle = imp_lab(n_imp[["Subtype"]]), x = "Subtype", y = "Share of arms") + theme_pps(9)
+figS1 <- (s1a + s1b) / (s1c + s1d) + plot_annotation(tag_levels = "A") &
+  theme(plot.title.position = "panel")   # subtitles start at the panel edge
+save_fig(figS1, "Figure_S1", 10, 6.5)
+figS1
+```
+
+**Figure S1. Imputation diagnostics.** Distributions of observed values (gray; arms with the value reported) and imputed values (green; arms without it, pooled over `r params$m` imputations) across all `r format(n_full, big.mark = ",")` arms for (A) the share of ECOG ≥2 patients, (B) the share of ECOG 1 patients, (C) ORR and (D) subtype. Values were imputed for `r fmt_n_pct(sum(!dat$ECOG_obs), n_full)` arms for the ECOG composition, `r fmt_n_pct(sum(!dat$ORR_obs), n_full)` for ORR and `r fmt_n_pct(sum(is.na(dat$Subtype)), n_full)` for subtype; both curves in a panel are smoothed with the same bandwidth (the larger of their two default bandwidths). The number and percentage of the `r n_pps` analyzed arms (both mPFS and mOS reported) with an imputed value are given above each panel; A and B are the same arms, because the ECOG composition was imputed as a whole.
+
+## Analysis datasets (multiple imputation then deletion)
+
+```{r analysis-data}
+E2_kn <- c(5, 15); E2_bk <- c(0, 85); E1_kn <- c(30, 50); E1_bk <- c(0, 100)
+
+derive_ecog <- function(d) {
+  d <- d |>
+    mutate(E2p = E2 + E3, E0 = 100 - E1 - E2 - E3, wECOG = (E1 + 2 * E2 + 3 * E3) / 100,
+           E1_10 = E1 / 10, E2p_10 = E2p / 10, wECOG_01 = wECOG * 10,
+           E2cat = factor(case_when(E2p == 0 ~ "0%", E2p < 5 ~ ">0 to <5%", E2p < 10 ~ "5 to <10%",
+                                    E2p < 20 ~ "10 to <20%", TRUE ~ "≥20%"),
+                          levels = c("0%", ">0 to <5%", "5 to <10%", "10 to <20%", "≥20%")),
+           E2ge10 = as.numeric(E2p >= 10))
+  b2 <- ns(d$E2p, knots = E2_kn, Boundary.knots = E2_bk)
+  b1 <- ns(d$E1, knots = E1_kn, Boundary.knots = E1_bk)
+  d$E2s1 <- b2[, 1]; d$E2s2 <- b2[, 2]; d$E2s3 <- b2[, 3]
+  d$E1s1 <- b1[, 1]; d$E1s2 <- b1[, 2]; d$E1s3 <- b1[, 3]
+  d
+}
+
+ana_all <- complete(imp, action = "long") |> as_tibble() |>
+  transmute(.imp, row_id = as.integer(.id), ORR, Subtype, Line, logN, Age, E1, E2, E3) |>
+  left_join(dat |> transmute(row_id, PMID, Year, Decade, Class, Size3, TTP, mPFS, mOS, PPS, PPS_set,
+                             ECOG_obs, ORR_obs, Sub_obs = !is.na(Subtype), Line_obs = !is.na(Line)),
+            by = "row_id") |>
+  filter(PPS_set) |>
+  mutate(N = exp(logN)) |>
+  derive_ecog()
+ana_list <- split(ana_all, ana_all$.imp)
+stopifnot(length(ana_list) == params$m, all(vapply(ana_list, nrow, 1L) == n_pps),
+          !anyNA(ana_all |> select(ORR, Subtype, Line, E1, E2, E3, N, Age)))
+G_trials <- n_distinct(pps$PMID)
+```
+
+# Models
+
+## Pooling functions
+
+Each model is fitted in every imputed dataset with trial-clustered (sandwich) SEs; coefficients and linear combinations are pooled by Rubin's rules with Barnard-Rubin degrees of freedom (complete-data df = number of trials minus 1). Joint tests of several coefficients are pooled with the D1 statistic, and simulation-based intervals draw from the pooled estimates and their total covariance.
+
+```{r pooling}
+rubin <- function(q, u, dfcom) {
+  m <- length(q); qbar <- mean(q); ubar <- mean(u); b <- if (m > 1) var(q) else 0
+  tt <- ubar + (1 + 1 / m) * b
+  lam <- if (tt > 0) (1 + 1 / m) * b / tt else 0
+  df_obs <- (dfcom + 1) / (dfcom + 3) * dfcom * (1 - lam)
+  df <- if (lam > 1e-12) { df_old <- (m - 1) / lam^2; df_old * df_obs / (df_old + df_obs) } else df_obs
+  se <- sqrt(tt); tq <- qt(0.975, df)
+  tibble(est = qbar, se = se, lo = qbar - tq * se, hi = qbar + tq * se, df = df,
+         p = if (se > 0) 2 * pt(-abs(qbar / se), df) else NA_real_, fmi = lam)
+}
+
+mi_fit <- function(dlist, formula, family, keep = NULL, weights = NULL) {
+  lapply(dlist, function(d) {
+    if (!is.null(keep)) d <- d[keep(d), , drop = FALSE]
+    d$.w <- if (is.null(weights)) 1 else d[[weights]] / mean(d[[weights]])
+    fit <- glm(formula, data = d, family = family, weights = .w, control = glm.control(maxit = 100))
+    b <- coef(fit); b <- b[!is.na(b)]                                  # drop aliased terms
+    V <- sandwich::vcovCL(fit, cluster = d$PMID, type = "HC0")[names(b), names(b), drop = FALSE]
+    list(b = b, V = V, G = n_distinct(d$PMID), n = nrow(d), fit = fit)
+  })
+}
+
+pool_lc <- function(mi, L) {   # L: named vector of weights on coefficients
+  qu <- t(vapply(mi, function(x) {
+    stopifnot(all(names(L) %in% names(x$b)))
+    l <- setNames(numeric(length(x$b)), names(x$b)); l[names(L)] <- L
+    c(q = sum(l * x$b), u = drop(crossprod(l, x$V %*% l)))
+  }, numeric(2)))
+  rubin(qu[, "q"], qu[, "u"], dfcom = mi[[1]]$G - 1)
+}
+
+ratio_of <- function(mi, L) {
+  pool_lc(mi, L) |> mutate(ratio = exp(est), r_lo = exp(lo), r_hi = exp(hi))
+}
+
+pool_vec <- function(mi, nm) {    # several coefficients: pooled estimates and total covariance (Rubin's rules)
+  Q <- do.call(rbind, lapply(mi, function(x) x$b[nm])); m <- nrow(Q)
+  U <- Reduce(`+`, lapply(mi, function(x) x$V[nm, nm, drop = FALSE])) / m
+  list(qbar = colMeans(Q), T = U + (1 + 1 / m) * cov(Q))
+}
+
+pool_wald <- function(mi, nm) {   # joint Wald test of several coefficients, pooled (D1; Li, Raghunathan and Rubin 1991)
+  Q <- do.call(rbind, lapply(mi, function(x) x$b[nm])); m <- nrow(Q); k <- length(nm)
+  Ubar <- Reduce(`+`, lapply(mi, function(x) x$V[nm, nm, drop = FALSE])) / m
+  qbar <- colMeans(Q); r <- (1 + 1 / m) * sum(diag(cov(Q) %*% solve(Ubar))) / k
+  D <- drop(t(qbar) %*% solve(Ubar) %*% qbar) / (k * (1 + r)); v <- k * (m - 1)
+  w <- if (v > 4) 4 + (v - 4) * (1 + (1 - 2 / v) / r)^2 else v * (1 + 1 / k) * (1 + 1 / r)^2 / 2
+  tibble(F = D, df1 = k, df2 = w, p = pf(D, k, w, lower.tail = FALSE))
+}
+
+mvn_draws <- function(n, mu, Sigma, seed = params$seed) {   # multivariate normal draws (Cholesky), reproducible
+  set.seed(seed)
+  sweep(matrix(rnorm(n * length(mu)), n) %*% chol(Sigma), 2, mu, "+")
+}
+```
+
+## Specification
+
+```{r specification}
+covs <- "Subtype + Line + Decade + Class + Size3"
+f_P <- function(y, extra = NULL) as.formula(paste(y, "~ E1_10 + E2p_10 +", covs, if (!is.null(extra)) paste("+", extra) else ""))
+f_W <- function(y, extra = NULL) as.formula(paste(y, "~ wECOG_01 +", covs, if (!is.null(extra)) paste("+", extra) else ""))
+f_0 <- function(y) as.formula(paste(y, "~", covs))
+endpoints <- c("ORR", "mPFS", "PPS", "mOS")
+fam <- list(ORR = quasipoisson(link = "log"), mPFS = Gamma(link = "log"),
+            PPS = Gamma(link = "log"), mOS = Gamma(link = "log"))
+keep_for <- list(ORR = function(d) d$ORR_obs, mPFS = NULL, PPS = NULL, mOS = NULL)  # ORR outcome: reported values only
+```
+
+All four endpoints share one adjustment set: subtype, line of therapy, publication year (per decade), treatment class and number of agents. ORR is not adjusted for in the primary models because it is one of the outcomes and may lie on the path from fitness to mPFS; adding it (the two-clock specification) is a sensitivity analysis. ECOG 1 and ECOG ≥2 are entered per 10 percentage points (ECOG 0 is the reference), wECOG per 0.1. Results are ratios of means: a ratio of 0.95 means a 5% shorter median (or lower ORR).
+
+## Fitness and the four endpoints (Figure 2, Table S3)
+
+```{r main-models}
+fits_P <- map(endpoints, ~ mi_fit(ana_list, f_P(.x), fam[[.x]], keep = keep_for[[.x]])) |> set_names(endpoints)
+fits_W <- map(endpoints, ~ mi_fit(ana_list, f_W(.x), fam[[.x]], keep = keep_for[[.x]])) |> set_names(endpoints)
+
+measure_levels <- c("ECOG 1", "ECOG ≥2", "wECOG", "Equal-spacing test")
+res_main <- bind_rows(
+  map_dfr(endpoints, ~ ratio_of(fits_P[[.x]], c(E1_10 = 1)) |> mutate(endpoint = .x, measure = "ECOG 1")),
+  map_dfr(endpoints, ~ ratio_of(fits_P[[.x]], c(E2p_10 = 1)) |> mutate(endpoint = .x, measure = "ECOG ≥2")),
+  map_dfr(endpoints, ~ ratio_of(fits_W[[.x]], c(wECOG_01 = 1)) |> mutate(endpoint = .x, measure = "wECOG")),
+  map_dfr(endpoints, ~ ratio_of(fits_P[[.x]], c(E2p_10 = 1, E1_10 = -2)) |> mutate(endpoint = .x, measure = "Equal-spacing test"))
+) |> mutate(endpoint = factor(endpoint, levels = endpoints), measure = factor(measure, levels = measure_levels))
+
+res_main |> transmute(measure, endpoint, ratio = round(ratio, 3), r_lo = round(r_lo, 3), r_hi = round(r_hi, 3),
+                      p = signif(p, 3), fmi = round(fmi, 2))
+```
+
+## PPS versus mPFS: one model of both outcomes
+
+The text compares the associations with PPS and with mPFS, so the comparison is tested directly. Both outcomes of each arm enter one gamma model in which every term (intercept, fitness, covariates) has its own coefficient for mPFS and for PPS, so the estimates equal those of the two separate models. Clustering by trial keeps the two rows of an arm, and all arms of a trial, in one cluster, so the sandwich also gives the covariance between the mPFS and PPS estimates. The result is the ratio of ratios (PPS ratio divided by mPFS ratio); below 1 means a stronger association with PPS.
+
+```{r pps-vs-mpfs}
+stack_ep <- function(d, ys = c("mPFS", "PPS")) {
+  out <- bind_rows(lapply(ys, function(y) { d$.y <- d[[y]]; d$ep <- y; d }))
+  out$ep <- factor(out$ep, levels = ys)
+  out
+}
+J_list <- lapply(ana_list, stack_ep)
+f_J <- function(expo, adj = covs) as.formula(paste(".y ~ 0 + ep + ep:(", expo, "+", adj, ")"))
+contrast_of <- function(mi, term) ratio_of(mi, setNames(c(1, -1), paste0(c("epPPS:", "epmPFS:"), term)))
+
+fits_J_P <- mi_fit(J_list, f_J("E1_10 + E2p_10"), Gamma(link = "log"))
+fits_J_W <- mi_fit(J_list, f_J("wECOG_01"), Gamma(link = "log"))
+# Check: the joint model reproduces the separate PPS model's estimate and standard error
+chk_j <- ratio_of(fits_J_P, c(`epPPS:E2p_10` = 1)); chk_s <- ratio_of(fits_P$PPS, c(E2p_10 = 1))
+stopifnot(abs(chk_j$est - chk_s$est) < 1e-6, abs(chk_j$se - chk_s$se) < 1e-6)
+
+res_contrast <- bind_rows(
+  contrast_of(fits_J_P, "E1_10") |> mutate(measure = "ECOG 1"),
+  contrast_of(fits_J_P, "E2p_10") |> mutate(measure = "ECOG ≥2"),
+  contrast_of(fits_J_W, "wECOG_01") |> mutate(measure = "wECOG"))
+res_contrast |> transmute(measure, ratio_of_ratios = round(ratio, 3), r_lo = round(r_lo, 3), r_hi = round(r_hi, 3),
+                          p = signif(p, 3))
+```
+
+```{r table-s3-associations}
+# Adjusted associations: the first rows of Table S3 (Figure 2 shows the same estimates, with their 20-point and 0.2 squares)
+row_labels <- c("ECOG 1" = "ECOG 1, +10 percentage points (replacing ECOG 0)",
+                "ECOG ≥2" = "ECOG ≥2, +10 percentage points (replacing ECOG 0)",
+                "wECOG" = "wECOG, +0.1 (10% of patients one grade worse)")
+tab_assoc <- res_main |>
+  filter(measure != "Equal-spacing test") |>
+  mutate(cell = fmt_ratio(ratio, r_lo, r_hi, near1 = "exact")) |>
+  select(measure, endpoint, cell) |>
+  pivot_wider(names_from = endpoint, values_from = cell) |>
+  mutate(`Fitness measure (contrast) or criterion` = row_labels[as.character(measure)]) |>
+  select(`Fitness measure (contrast) or criterion`, all_of(endpoints))
+tab_assoc
+```
+
+```{r figure2, fig.width = 4.75, fig.height = 8.75, out.width = "50%"}
+# Six panels share one x-axis: each fitness measure for a 10-point (0.1 wECOG) and a 20-point (0.2 wECOG) shift,
+# stacked so that the same endpoint can be compared down the figure.
+# The figure is 4.75 in wide: one journal column at the scale at which the 10-in figures fill the page width.
+# Each estimate with its 95% CI is written in a column to the right of the panels, in the plot margin
+# (clip = "off"). For the 10-point and 0.1 shifts the numbers are those of Table S3, except that a limit just
+# below 1 is shown as 0.99 (near1 = "side") where Table S3 gives three decimals.
+# Points and lines are drawn at the values printed in that column (two decimals), so that estimates printed
+# alike sit at the same position and an estimate printed as 1.00 sits on the line at 1. The unrounded values
+# are in Table S3 (and in res_main).
+as_printed <- function(x, lo, hi) {               # a confidence limit as fmt_ratio(..., near1 = "side") prints it
+  r <- as.numeric(sprintf("%.2f", x))
+  near <- (hi < 1 | lo > 1) & r == 1               # interval excludes 1, but this limit rounds to 1.00
+  r[near] <- 1 + sign(x[near] - 1) * 0.01
+  r
+}
+# The 20-point (0.2 wECOG) shifts come from the same log-linear models: twice the coefficient and twice its standard
+# error, so the ratio and both confidence limits are those of the 10-point (0.1) shift squared, with the same P value.
+fp10 <- res_main |>
+  filter(measure != "Equal-spacing test") |>
+  select(measure, endpoint, ratio, r_lo, r_hi)
+fp <- bind_rows(mutate(fp10, step = 1L),
+                mutate(fp10, step = 2L, ratio = ratio^2, r_lo = r_lo^2, r_hi = r_hi^2)) |>
+  mutate(endpoint = factor(endpoint, levels = rev(endpoints)),
+         panel = factor(paste(measure, step),
+                        levels = c("ECOG 1 1", "ECOG 1 2", "ECOG ≥2 1", "ECOG ≥2 2", "wECOG 1", "wECOG 2"),
+                        labels = c("ECOG 1, +10 points", "ECOG 1, +20 points", "ECOG ≥2, +10 points",
+                                   "ECOG ≥2, +20 points", "wECOG, +0.1", "wECOG, +0.2")),
+         lab = fmt_ratio(ratio, r_lo, r_hi, near1 = "side"),
+         x_est = as.numeric(sprintf("%.2f", ratio)),             # drawn values = printed values
+         x_lo = as_printed(r_lo, r_lo, r_hi), x_hi = as_printed(r_hi, r_lo, r_hi))
+stopifnot(identical(sprintf("%.2f (%.2f–%.2f)", fp$x_est, fp$x_lo, fp$x_hi), fp$lab))   # what is drawn is what is printed
+x_lim <- c(0.70, 1.10)                                        # axis range; both ends carry a grid line
+brks <- round(seq(0.70, 1.10, by = 0.05), 2)
+lab_x <- label_number(accuracy = 0.01)(brks); lab_x[c(1, length(brks))] <- ""   # no labels at the two ends
+stopifnot(all(fp$x_lo >= x_lim[1]), all(fp$x_hi <= x_lim[2]))   # every interval lies inside the axis range
+x_txt <- 10^(log10(x_lim[2]) + 0.055 * diff(log10(x_lim)))    # left edge of the text column
+txt_head <- tibble(panel = factor(levels(fp$panel)[1], levels = levels(fp$panel)), lab = "Ratio (95% CI)")
+fig2 <- ggplot(fp, aes(x = x_est, y = endpoint, color = endpoint)) +
+  geom_vline(xintercept = 1, color = col$axis, linewidth = 0.45) +
+  geom_errorbarh(aes(xmin = x_lo, xmax = x_hi), height = 0, linewidth = 0.54) +
+  # open circles (white center, ring in the endpoint color), about 1.7 mm across
+  geom_point(shape = 21, fill = "white", size = 1.44, stroke = 0.675) +
+  geom_text(aes(x = x_txt, label = lab), hjust = 0, size = 2.8, color = col$ink2, family = "Arial") +
+  # heading of the text column, level with the title of the first panel
+  geom_text(data = txt_head, aes(x = x_txt, y = Inf, label = lab), inherit.aes = FALSE, hjust = 0, vjust = -0.9,
+            size = 2.8, color = col$ink2, family = "Arial") +
+  scale_color_manual(values = endpoint_cols, guide = "none") +
+  scale_x_log10(breaks = brks, labels = lab_x, expand = c(0, 0)) +
+  scale_y_discrete(expand = expansion(add = c(0.6, 0.6))) +
+  coord_cartesian(xlim = x_lim, clip = "off") +
+  facet_wrap(~ panel, ncol = 1) +
+  labs(x = "Ratio of means (log scale)", y = NULL) +
+  theme_pps() +
+  theme(panel.grid.major.y = element_blank(), panel.spacing.y = unit(0.35, "lines"),
+        axis.title.x = element_text(margin = margin(t = 8)),         # room between the axis values and the axis title
+        plot.background = element_rect(fill = "white", color = col$axis, linewidth = 0.7),   # thin frame around the figure
+        plot.margin = margin(10, 84, 14, 12))                        # the right margin holds the text column
+save_fig(fig2, "Figure_2", 4.75, 8.75)
+fig2
+```
+
+**Figure 2. Population fitness is associated with PPS more than with ORR or mPFS.** Adjusted ratios of means (95% CI) for ORR, mPFS, PPS and mOS in `r n_pps` arms: a 10- or 20-percentage-point shift from ECOG 0 to ECOG 1 (top two panels) or from ECOG 0 to ECOG ≥2 (middle two panels), from one model with both percentages, and a 0.1 or 0.2 increase in wECOG, where 0.1 is equivalent to 10% of patients one grade worse (bottom two panels; separate model). The 20-point and 0.2 ratios come from the same models; each ratio and its confidence limits are the squares of those for 10 points or 0.1. Ratios below 1 indicate a lower ORR or a shorter mPFS, PPS or mOS; the numbers at the right give each ratio with its 95% CI, and the x-axis is on a log scale. Points, lines and numbers show values rounded to two decimals; upper limits that lie just below 1 are shown as 0.99 (exact values in Table S3). Models were adjusted for subtype, line of therapy, publication year, treatment class and number of agents, with trial-clustered standard errors, and pooled over `r params$m` imputations. PPS, mOS minus mPFS.
+
+## Distribution checks for the gamma models (Supplementary Methods S4)
+
+The gamma models assume positive, right-skewed outcomes whose spread grows with their level. Outcomes are observed in all analyzed arms, so their raw distributions need no imputation. Skewness is the moment coefficient (g1). The spread is examined against each arm's fitted mean from the primary model (both ECOG percentages and the covariates), averaged over the imputations: arms are grouped into tenths of the fitted mean, and the slope of log variance on log mean estimates the power p in Var(Y) proportional to mean^p (gamma p = 2, quasi-Poisson p = 1, constant variance p = 0).
+
+```{r distribution-checks}
+skew_g1 <- function(x) { z <- x - mean(x); mean(z^3) / mean(z^2)^1.5 }
+stopifnot(all(vapply(ana_list, function(d) identical(d$row_id, ana_list[[1]]$row_id), TRUE)))
+dist_check <- map_dfr(c("mPFS", "PPS", "mOS"), function(y) {
+  v  <- ana_list[[1]][[y]]                                              # observed in every analyzed arm
+  mu <- rowMeans(sapply(fits_P[[y]], function(x) fitted(x$fit)))        # fitted mean, averaged over imputations
+  g  <- tibble(v, tenth = ntile(mu, 10)) |> group_by(tenth) |> summarize(m = mean(v), s = sd(v))
+  tibble(endpoint = y, median = median(v), mean = mean(v), skew = skew_g1(v), skew_log = skew_g1(log(v)),
+         mean_low_tenth = g$m[1], mean_high_tenth = g$m[10], sd_low_tenth = g$s[1], sd_high_tenth = g$s[10],
+         var_power = unname(coef(lm(log(s^2) ~ log(m), data = g))[2]))
+})
+dist_check |> mutate(across(where(is.numeric), ~ round(.x, 2))) |> as.data.frame()
+```
+
+## Choice of fitness measure: equal-spacing test and cross-validated fit
+
+The equal-spacing test asks whether wECOG's assumption holds, that one ECOG ≥2 patient counts exactly as two ECOG 1 patients. It is the ratio (ECOG ≥2 ratio)/(ECOG 1 ratio)^2 from the percentage model (Table S3); this is identical to the coefficient of %ECOG ≥2 in a model containing wECOG and %ECOG ≥2, with ECOG 3 counted as 2. Cross-validated R² (10 folds by trial, log scale, same folds in every imputation) shows how much each fitness measure adds to the covariates.
+
+```{r cv}
+cv_r2 <- function(dlist, y, rhs, K = 10, seed = params$seed) {
+  ids <- sort(unique(dlist[[1]]$PMID)); set.seed(seed)
+  fold <- setNames(sample(rep(seq_len(K), length.out = length(ids))), ids)
+  r2 <- vapply(dlist, function(d) {
+    fk <- fold[as.character(d$PMID)]; pred <- numeric(nrow(d))
+    for (k in seq_len(K)) {
+      tr <- fk != k
+      fit <- glm(as.formula(paste(y, "~", rhs)), data = d[tr, ], family = Gamma(link = "log"),
+                 control = glm.control(maxit = 100))
+      pred[!tr] <- predict(fit, newdata = d[!tr, ], type = "link")
+    }
+    ly <- log(d[[y]]); 1 - sum((ly - pred)^2) / sum((ly - mean(ly))^2)
+  }, numeric(1))
+  c(mean = mean(r2), min = min(r2), max = max(r2))
+}
+cv_models <- c("Covariates only" = covs,
+               "+ wECOG" = paste("wECOG_01 +", covs),
+               "+ ECOG 1 and ECOG ≥2 (linear)" = paste("E1_10 + E2p_10 +", covs),
+               "+ ECOG 1 and ECOG ≥2 (splines)" = paste("E1s1 + E1s2 + E1s3 + E2s1 + E2s2 + E2s3 +", covs))
+cv_res <- expand_grid(model = names(cv_models), y = c("mPFS", "PPS", "mOS")) |>
+  mutate(r2 = map2(y, model, ~ cv_r2(ana_list, .x, cv_models[[.y]]))) |>
+  unnest_wider(r2)
+cv_res |> mutate(across(c(mean, min, max), ~ round(.x, 3)))
+```
+
+```{r table-s3}
+es <- res_main |> filter(measure == "Equal-spacing test")
+tabS3 <- bind_rows(
+  tab_assoc |> rename(Criterion = 1),
+  tibble(Criterion = "Equal-spacing test, ratio (95% CI)",
+         !!!setNames(as.list(fmt_ratio(es$ratio, es$r_lo, es$r_hi, near1 = "exact")), as.character(es$endpoint))),
+  tibble(Criterion = "Equal-spacing test, P", !!!setNames(as.list(fmt_p(es$p)), as.character(es$endpoint))),
+  cv_res |> mutate(Criterion = paste("Cross-validated R²,", tolower(substr(model, 1, 1)) |> paste0(substring(model, 2))),
+                   cell = sprintf("%.3f (%.3f–%.3f)", mean, min, max)) |>
+    select(Criterion, y, cell) |> pivot_wider(names_from = y, values_from = cell) |> mutate(ORR = "–")
+) |> select(Criterion, all_of(endpoints))
+stopifnot(startsWith(tabS3$Criterion[1:3], c("ECOG 1", "ECOG ≥2", "wECOG")))   # same order as res_contrast
+contrast_cells <- with(res_contrast, paste0(fmt_ratio(ratio, r_lo, r_hi, near1 = "exact"), "; ", p_eq(p)))
+tabS3 <- tabS3 |>
+  mutate(`PPS/mPFS (ratio of ratios)` = c(contrast_cells, rep("–", n() - length(contrast_cells)))) |>
+  rename(`Fitness measure (contrast) or criterion` = Criterion)
+ftS3 <- make_ft(tabS3, landscape = TRUE, caption = "Table S3. Adjusted associations of population fitness with ORR, mPFS, PPS and mOS, and choice of fitness measure (575 arms)",
+                footer = c("Ratios of means (95% CI): gamma GLMs with log link for mPFS, PPS and mOS, quasi-Poisson GLM with log link for ORR; adjusted for subtype, line of therapy, publication year (per decade), treatment class and number of agents. Trial-clustered SEs; 20 imputations pooled by Rubin's rules.",
+                           "ECOG 1 and ECOG ≥2 entered together (ECOG 0 is the reference), so each ratio describes replacing 10% of an arm's ECOG 0 patients. wECOG fitted in a separate model.",
+                           "Equal-spacing test: ratio = (ECOG ≥2 ratio)/(ECOG 1 ratio)². A value of 1 means an ECOG ≥2 patient counts exactly twice an ECOG 1 patient, as wECOG assumes; below 1 means ECOG ≥2 patients carry more of the association than wECOG allows.",
+                           "PPS/mPFS: the PPS ratio divided by the mPFS ratio, from one model of both outcomes with outcome-specific coefficients and trial-clustered SEs (Supplementary Methods S4); below 1 means a stronger association with PPS than with mPFS.",
+                           "The ORR model excludes the arms whose ORR was imputed. PPS is defined operationally as mOS minus mPFS.",
+                           near1_note,
+                           sprintf("Pre-specified spread rule (fixed before outcome models): %d of %d arms with reported ECOG (%.1f%%) enrolled any ECOG ≥2 patients (threshold 25%%) and %d (%.1f%%) enrolled 10%% or more (threshold 5%%); primary measure: %s.",
+                                   rule$any_ECOG2, rule$arms_reported, 100 * rule$p_any, rule$ECOG2_10plus, 100 * rule$p_10, primary_measure),
+                           "Cross-validated R²: log scale, 10 folds by trial, same folds in every imputation; mean (range) over 20 imputations. Covariates: subtype, line, publication year, treatment class, number of agents."))
+save_tab(ftS3, "Table_S3", landscape = TRUE)
+ftS3
+```
+
+```{r equal-spacing-check}
+# Check of the algebra: with ECOG 3 counted as 2, wECOG per 0.1 = E1_10 + 2 * E2p_10, so in a model with
+# wECOG and %ECOG >=2 the %ECOG >=2 coefficient equals beta(ECOG >=2) - 2 * beta(ECOG 1) from the percentage model.
+d1 <- ana_list[[1]] |> mutate(wECOG2_01 = E1_10 + 2 * E2p_10)
+fit_a <- glm(f_P("PPS"), data = d1, family = Gamma(link = "log"))
+fit_b <- glm(as.formula(paste("PPS ~ wECOG2_01 + E2p_10 +", covs)), data = d1, family = Gamma(link = "log"))
+c(contrast_from_percentage_model = unname(coef(fit_a)["E2p_10"] - 2 * coef(fit_a)["E1_10"]),
+  ECOG2_coefficient_beside_wECOG = unname(coef(fit_b)["E2p_10"]))
+
+# Decision
+es_p <- setNames(es$p, as.character(es$endpoint))
+cv_w <- cv_res |> filter(model == "+ wECOG") |> pull(mean)
+cv_p <- cv_res |> filter(model == "+ ECOG 1 and ECOG ≥2 (linear)") |> pull(mean)
+max_gain <- max(abs(cv_p - cv_w))
+equal_ok <- all(es_p > 0.05) && max_gain < 0.01
+decision_text <- if (equal_ok) {
+  sprintf(paste("wECOG loses almost no information in these data: the equal-spacing ratio is close to 1 for every endpoint (all P > 0.05),",
+                "and replacing wECOG with the two percentages changes cross-validated R² by at most %.3f.",
+                "Under the pre-specified rule the percentages stay the primary measure, because they are the unit in which eligibility",
+                "and real-world populations are described (for example, 10%% of patients with ECOG ≥2). wECOG is a validated",
+                "one-number summary (each 0.1 = 10%% of patients one grade worse), which supports the earlier analyses that used it."),
+          max_gain)
+} else {
+  paste("The equal-spacing assumption fails for at least one endpoint, so wECOG loses information:",
+        "report the percentages as primary and treat wECOG results as an approximation.")
+}
+```
+
+**Decision.** `r decision_text`
+
+## Shape of the association (Figure 3, Table S4)
+
+```{r association-shape}
+f_spl <- function(y) as.formula(paste(y, "~ E1s1 + E1s2 + E1s3 + E2s1 + E2s2 + E2s3 +", covs))
+f_cat <- function(y) as.formula(paste(y, "~ E2cat + E1_10 +", covs))
+f_10  <- function(y) as.formula(paste(y, "~ E2ge10 + E1_10 +", covs))
+two <- c("mPFS", "PPS")
+fits_spl <- map(two, ~ mi_fit(ana_list, f_spl(.x), Gamma(link = "log"))) |> set_names(two)
+fits_cat <- map(two, ~ mi_fit(ana_list, f_cat(.x), Gamma(link = "log"))) |> set_names(two)
+fits_10  <- map(two, ~ mi_fit(ana_list, f_10(.x), Gamma(link = "log"))) |> set_names(two)
+
+spline_curve <- function(grid, kn, bk, prefix, y, ref = 0) {   # ratio relative to the reference share
+  B <- ns(grid, knots = kn, Boundary.knots = bk); B0 <- ns(ref, knots = kn, Boundary.knots = bk)
+  map_dfr(seq_along(grid), function(g) {
+    L <- setNames(as.numeric(B[g, ] - B0[1, ]), paste0(prefix, 1:3))
+    if (all(abs(L) < 1e-12)) return(tibble(ratio = 1, r_lo = 1, r_hi = 1, x = grid[g], endpoint = y))
+    ratio_of(fits_spl[[y]], L) |> transmute(ratio, r_lo, r_hi, x = grid[g], endpoint = y)
+  })
+}
+# ECOG >=2: reference 0% (where most arms sit); ECOG 1: reference 40% (near its median), shown over 10-70%
+# because few arms have no ECOG 1 patients at all.
+curves <- bind_rows(
+  map_dfr(two, ~ spline_curve(seq(0, 40, 1), E2_kn, E2_bk, "E2s", .x, ref = 0)) |> mutate(panel = "ECOG ≥2"),
+  map_dfr(two, ~ spline_curve(seq(10, 70, 1), E1_kn, E1_bk, "E1s", .x, ref = 40)) |> mutate(panel = "ECOG 1"))
+
+cat_levels <- levels(ana_all$E2cat)[-1]
+res_cat <- map_dfr(two, function(y) map_dfr(cat_levels, function(lv)
+  ratio_of(fits_cat[[y]], setNames(1, paste0("E2cat", lv))) |> mutate(endpoint = y, level = lv)))
+res_10 <- map_dfr(two, ~ ratio_of(fits_10[[.x]], c(E2ge10 = 1)) |> mutate(endpoint = .x))
+res_cat |> select(endpoint, level, ratio, r_lo, r_hi, p) |> mutate(across(where(is.numeric), ~ signif(.x, 3)))
+res_10 |> select(endpoint, ratio, r_lo, r_hi, p) |> mutate(across(where(is.numeric), ~ signif(.x, 3)))
+
+# Tests of shape (Table S4).
+# (1) Departure from log-linearity: the ECOG >=2 spline above re-expressed as a linear term plus the two nonlinear
+#     terms of a restricted cubic spline with the same knots (0, 5, 15 and 85%), which gives the same fitted curve;
+#     the two nonlinear terms are tested jointly (pooled Wald test).
+# (2) Change of slope at 10% (the cut of Sjoquist et al.): a linear spline with a knot at 10% ECOG >=2.
+rcs_nonlin <- function(x, kn) {   # nonlinear terms of a restricted cubic spline (Harrell's parameterization)
+  k <- length(kn); tk <- kn[k]; tk1 <- kn[k - 1]
+  sapply(seq_len(k - 2), function(j) (pmax(x - kn[j], 0)^3 - pmax(x - tk1, 0)^3 * (tk - kn[j]) / (tk - tk1) +
+                                        pmax(x - tk, 0)^3 * (tk1 - kn[j]) / (tk - tk1)) / (tk - kn[1])^2)
+}
+E2_rcs_kn <- c(E2_bk[1], E2_kn, E2_bk[2])
+shape_list <- lapply(ana_list, function(d) {
+  nl <- rcs_nonlin(d$E2p, E2_rcs_kn); d$E2nl1 <- nl[, 1]; d$E2nl2 <- nl[, 2]
+  d$E2p_10_above10 <- pmax(d$E2p - 10, 0) / 10
+  d
+})
+f_nl    <- function(y) as.formula(paste(y, "~ E2p_10 + E2nl1 + E2nl2 + E1s1 + E1s2 + E1s3 +", covs))
+f_hinge <- function(y) as.formula(paste(y, "~ E2p_10 + E2p_10_above10 + E1_10 +", covs))
+# Check: same fitted curve as the natural-spline model (equal deviance in the first imputed dataset)
+stopifnot(abs(deviance(glm(f_nl("PPS"), data = shape_list[[1]], family = Gamma(link = "log"))) -
+                deviance(fits_spl$PPS[[1]]$fit)) < 1e-6)
+shape_tests <- map_dfr(two, function(y) {
+  nl <- pool_wald(mi_fit(shape_list, f_nl(y), Gamma(link = "log")), c("E2nl1", "E2nl2"))
+  mh <- mi_fit(shape_list, f_hinge(y), Gamma(link = "log"))
+  r_below <- ratio_of(mh, c(E2p_10 = 1)); r_above <- ratio_of(mh, c(E2p_10 = 1, E2p_10_above10 = 1))
+  r_change <- ratio_of(mh, c(E2p_10_above10 = 1))
+  tibble(endpoint = y, p_nonlinear = nl$p,
+         below = fmt_ratio(r_below$ratio, r_below$r_lo, r_below$r_hi, near1 = "exact"),
+         above = fmt_ratio(r_above$ratio, r_above$r_lo, r_above$r_hi, near1 = "exact"),
+         change = fmt_ratio(r_change$ratio, r_change$r_lo, r_change$r_hi, near1 = "exact"), p_change = r_change$p)
+})
+shape_tests
+# PPS vs mPFS at the 10% cut (one model of both outcomes)
+fits_J_10 <- mi_fit(J_list, f_J("E2ge10 + E1_10"), Gamma(link = "log"))
+res_10_contrast <- contrast_of(fits_J_10, "E2ge10")
+res_10_contrast |> select(ratio, r_lo, r_hi, p)
+```
+
+```{r figure3, fig.width = 10, fig.height = 3.8}
+# Two panels on one log scale (same y-limits), combined with patchwork so that the panel letters sit outside
+# the panels, as in Figures 1 and S1. ECOG 1 comes first (A) and ECOG >=2 second (B), the order of Figure 2. The
+# panel widths are proportional to the x ranges (ECOG 1 10-70%, 60 points; ECOG >=2 0-40%, 40 points), so a
+# percentage point has the same width in both panels and their slopes compare directly. Each curve is named at its
+# right end, so no legend is needed; the reference share (open circle) is given in the x-axis title because it
+# defines every ratio in the panel. The horizontal grid lines and the line at 1 are drawn as segments over the
+# x range only (10-70% and 0-40%), so they stop at the last tick instead of running into the space on the right
+# that holds the curve names.
+curves <- curves |> mutate(endpoint = factor(endpoint, levels = two))
+y_lims <- range(c(curves$r_lo, curves$r_hi))
+y_brks <- c(0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.1, 1.2, 1.3)
+shape_panel <- function(pan, ref, rug_x, xlab, x_brks, y_axis = TRUE) {   # x_brks include both ends of the range
+  cd <- filter(curves, panel == pan)
+  ends <- cd |> group_by(endpoint) |> slice_max(x, n = 1) |> ungroup()
+  x_rng <- range(x_brks)
+  y_grid <- y_brks[y_brks >= y_lims[1] & y_brks <= y_lims[2]]   # the y breaks shown, as in the theme's grid
+  p <- ggplot(cd, aes(x = x, y = ratio)) +
+    annotate("segment", x = x_rng[1], xend = x_rng[2], y = y_grid, yend = y_grid, color = col$grid, linewidth = 0.3) +
+    annotate("segment", x = x_rng[1], xend = x_rng[2], y = 1, yend = 1, color = col$axis, linewidth = 0.45) +
+    geom_ribbon(aes(ymin = r_lo, ymax = r_hi, fill = endpoint), alpha = 0.22) +
+    geom_line(aes(color = endpoint), linewidth = 1) +
+    geom_rug(data = tibble(x = rug_x), aes(x = x), inherit.aes = FALSE, sides = "b", color = col$ink2,
+             alpha = 0.25, length = unit(0.025, "npc")) +
+    annotate("point", x = ref, y = 1, shape = 21, fill = "white", color = col$ink, size = 2.2, stroke = 0.7) +
+    geom_text(data = ends, aes(label = endpoint), hjust = -0.15, size = 3.1, color = col$ink, family = "Arial") +
+    scale_color_manual(values = endpoint_cols[two], guide = "none") +
+    scale_fill_manual(values = endpoint_cols[two], guide = "none") +
+    scale_y_log10(limits = y_lims, breaks = y_brks, labels = label_number(accuracy = 0.1)) +
+    scale_x_continuous(breaks = x_brks, expand = expansion(mult = c(0.01, 0.1))) +
+    coord_cartesian(clip = "off") +
+    labs(x = xlab, y = if (y_axis) "Ratio of means (log scale)" else NULL) +
+    theme_pps() + theme(panel.grid.major.y = element_blank())   # drawn above as segments over the x range
+  if (!y_axis) p <- p + theme(axis.text.y = element_blank())   # same y-scale as panel A, labeled once
+  p
+}
+p3a <- shape_panel("ECOG 1", ref = 40, rug_x = obs_pps$ECOG_1[obs_pps$ECOG_1 >= 10 & obs_pps$ECOG_1 <= 70],
+                  xlab = "ECOG 1 (% of patients; reference 40%)", x_brks = seq(10, 70, 10))
+p3b <- shape_panel("ECOG \u22652", ref = 0, rug_x = obs_pps$E2p[obs_pps$E2p <= 40],
+                  xlab = "ECOG \u22652 (% of patients; reference 0%)", x_brks = seq(0, 40, 10), y_axis = FALSE)
+fig3 <- p3a + p3b + plot_layout(widths = c(70 - 10, 40 - 0)) + plot_annotation(tag_levels = "A")   # widths = x ranges
+save_fig(fig3, "Figure_3", 10, 3.8)
+# Values behind the last sentence of the caption (panel B)
+curves |> filter(panel == "ECOG \u22652", x %in% c(0, 3, 5, 7, 10, 20, 30, 40)) |>
+  transmute(endpoint, x, ratio = round(ratio, 3), r_lo = round(r_lo, 3), r_hi = round(r_hi, 3)) |> print(n = Inf)
+with(filter(curves, panel == "ECOG \u22652", endpoint == "mPFS"), all(r_lo <= 1 & r_hi >= 1))   # mPFS band includes 1
+fig3
+```
+
+**Figure 3. Shape of the association of mPFS and PPS with the ECOG composition of enrolled patients.** Adjusted ratios of means (natural splines; shaded bands, 95% CI) for mPFS (blue) and PPS (pink) (A) by the percentage of ECOG 1 patients, relative to arms with 40%, and (B) by the percentage of ECOG ≥2 patients, relative to arms with none (open circles). Together, the two references describe a typical trial restricted to ECOG 0–1 (60/40/0), so panel B shows how expected mPFS and PPS differ when such a trial enrolls ECOG ≥2 patients. In both panels the added patients replace ECOG 0 patients, and each curve is adjusted for the other percentage and for the covariates listed for Figure 2. Panel widths are proportional to the x-axis ranges, so a percentage point has the same width in both panels. Ticks on the x-axes show the observed arms; the y-axis is on a log scale. In panel B, the PPS curve falls as the ECOG ≥2 share rises, without departing from a log-linear decline (`r p_eq(shape_tests$p_nonlinear[shape_tests$endpoint == "PPS"])`; Table S4), whereas the mPFS curve declines only slightly and its band includes 1 across the range. Bands are pointwise 95% CIs for each curve, not for the difference between curves, so overlapping bands do not show that mPFS and PPS are equally associated with the ECOG mix. Compared directly in the log-linear models (Supplementary Methods S4), the PPS association was stronger than the mPFS association for ECOG ≥2 (ratio of ratios per 10 points 0.92, 95% CI 0.88–0.96; P < 0.001) but not clearly for ECOG 1 (0.98, 0.94–1.01; P = 0.19).
+
+```{r table-s4}
+n_cat <- ana_all |> count(.imp, E2cat) |> group_by(E2cat) |> summarize(n_mean = mean(n))
+n_cat_obs <- obs_pps |> mutate(E2cat = cut(E2p, c(-Inf, 0, 4.999999, 9.999999, 19.999999, Inf),
+                                           labels = levels(ana_all$E2cat))) |> count(E2cat)
+tabS4 <- bind_rows(
+  tibble(level = "0%", endpoint = two, cell = "1 (reference)"),
+  res_cat |> transmute(level, endpoint, cell = paste0(fmt_ratio(ratio, r_lo, r_hi, near1 = "exact"), "; ", p_eq(p)))) |>
+  pivot_wider(names_from = endpoint, values_from = cell) |>
+  left_join(n_cat_obs |> transmute(level = as.character(E2cat), `Arms with reported ECOG, n` = n), by = "level") |>
+  left_join(n_cat |> transmute(level = as.character(E2cat), `All arms, n (mean over imputations)` = sprintf("%.0f", n_mean)), by = "level") |>
+  mutate(level = factor(level, levels = levels(ana_all$E2cat))) |> arrange(level) |>
+  mutate(level = paste("ECOG ≥2:", level)) |>
+  bind_rows(tibble(level = "ECOG ≥2 at 10% or more vs less than 10%",
+                   mPFS = paste0(fmt_ratio(res_10$ratio[1], res_10$r_lo[1], res_10$r_hi[1], near1 = "exact"), "; ", p_eq(res_10$p[1])),
+                   PPS = paste0(fmt_ratio(res_10$ratio[2], res_10$r_lo[2], res_10$r_hi[2], near1 = "exact"), "; ", p_eq(res_10$p[2])),
+                   `Arms with reported ECOG, n` = sum(obs_pps$E2p >= 10),
+                   `All arms, n (mean over imputations)` = sprintf("%.0f", mean(tapply(ana_all$E2ge10, ana_all$.imp, sum))))) |>
+  rename(`Share of ECOG ≥2 patients` = level) |>
+  mutate(`Arms with reported ECOG, n` = as.character(`Arms with reported ECOG, n`))
+st <- function(y, col) shape_tests[[col]][shape_tests$endpoint == y]
+tabS4 <- tabS4 |>
+  bind_rows(tibble(`Share of ECOG ≥2 patients` = c("Ratio per 10 points below 10% (linear spline)",
+                                                   "Ratio per 10 points at 10% or more (linear spline)",
+                                                   "Change of slope at 10%, P",
+                                                   "Departure from log-linearity, P"),
+                   mPFS = c(st("mPFS", "below"), st("mPFS", "above"), fmt_p(st("mPFS", "p_change")), fmt_p(st("mPFS", "p_nonlinear"))),
+                   PPS  = c(st("PPS", "below"),  st("PPS", "above"),  fmt_p(st("PPS", "p_change")),  fmt_p(st("PPS", "p_nonlinear"))),
+                   `Arms with reported ECOG, n` = "–", `All arms, n (mean over imputations)` = "–"))
+ftS4 <- make_ft(tabS4, landscape = TRUE, caption = "Table S4. mPFS and PPS by ECOG ≥2 category and the ≥10% cut",
+                footer = c("Ratios of means (95% CI) relative to arms with no ECOG ≥2 patients, adjusted for %ECOG 1 and the primary covariates; gamma GLMs with log link; trial-clustered SEs; 20 imputations.",
+                           "The 10% cut follows Sjoquist et al. (Ther Adv Med Oncol 2018), who grouped ovarian cancer trials by 10% or more patients with performance status 2 or worse.",
+                           sprintf("At the 10%% cut the PPS ratio was lower than the mPFS ratio: ratio of ratios %s; %s (one model of both outcomes, Supplementary Methods S4).",
+                                   fmt_ratio(res_10_contrast$ratio, res_10_contrast$r_lo, res_10_contrast$r_hi, near1 = "exact"), p_eq(res_10_contrast$p)),
+                           "Linear spline: %ECOG ≥2 entered as a linear term with a change of slope allowed at 10%. Departure from log-linearity: pooled Wald test of the two nonlinear terms of a restricted cubic spline with the knots of Figure 3B (0, 5, 15 and 85%), which gives the same curve.",
+                           near1_note))
+save_tab(ftS4, "Table_S4", landscape = TRUE)
+ftS4
+```
+
+# Expected survival by ECOG mix (Table 2, Figure S2)
+
+Under the log-linear models the ratio between two ECOG mixes is the same for every arm, so expected values standardized to the 575 analyzed arms follow from one baseline (all arms set to ECOG 0/1/≥2 = 60/40/0, other covariates as observed) multiplied by the pooled ratio. Table 2 has two blocks that share this reference. In the first, ECOG 1 patients replace ECOG 0 patients and no ECOG ≥2 patients are enrolled. In the second, ECOG ≥2 patients replace ECOG 0 patients and ECOG 1 is held at 40% (the mixes drawn in Figure S2), so the two blocks compare the same 10-, 20- and 30-point shifts.
+
+```{r scenarios}
+scen <- tibble(Scenario = c("ECOG 0–1 only (60/40/0)", "10% ECOG ≥2 (50/40/10)",
+                            "20% ECOG ≥2 (40/40/20)", "30% ECOG ≥2 (30/40/30)"),
+               k = 0:3)
+std_mean <- function(mi, E1_10 = 4, E2p_10 = 0) {
+  mean(vapply(mi, function(x) {
+    nd <- x$fit$data; nd$E1_10 <- E1_10; nd$E2p_10 <- E2p_10
+    mean(predict(x$fit, newdata = nd, type = "response"))
+  }, numeric(1)))
+}
+three <- c("mPFS", "PPS", "mOS")
+base_vals <- map_dbl(three, ~ std_mean(fits_P[[.x]])) |> set_names(three)
+scen_res <- map_dfr(three, function(y) map_dfr(scen$k, function(k) {
+  if (k == 0) return(tibble(endpoint = y, k = 0, ratio = 1, r_lo = 1, r_hi = 1))
+  ratio_of(fits_P[[y]], c(E2p_10 = k)) |> transmute(endpoint = y, k = k, ratio, r_lo, r_hi)
+})) |>
+  mutate(months = base_vals[endpoint] * ratio, lo = base_vals[endpoint] * r_lo, hi = base_vals[endpoint] * r_hi) |>
+  left_join(scen, by = "k")
+scen_wide <- scen_res |> select(Scenario, k, endpoint, months) |> pivot_wider(names_from = endpoint, values_from = months) |>
+  mutate(d_mPFS = mPFS - mPFS[k == 0], d_PPS = PPS - PPS[k == 0], d_sum = d_mPFS + d_PPS,
+         share_after = if_else(k == 0, NA_real_, d_PPS / d_sum))
+scen_wide
+
+# 95% CI for the share of the loss arising after progression: draws of the ECOG >=2 coefficients for mPFS and PPS
+# from their joint distribution (one model of both outcomes; pooled estimates and total covariance), with the
+# baseline values held fixed, as for the expected values.
+pv_share <- pool_vec(fits_J_P, c("epmPFS:E2p_10", "epPPS:E2p_10"))
+draws_share <- mvn_draws(1e5, pv_share$qbar, pv_share$T)
+share_fun <- function(bF, bP, k) {
+  dF <- base_vals[["mPFS"]] * (exp(k * bF) - 1); dP <- base_vals[["PPS"]] * (exp(k * bP) - 1)
+  dP / (dF + dP)
+}
+share_ci <- map_dfr(1:3, function(k) {
+  s <- share_fun(draws_share[, 1], draws_share[, 2], k)
+  tibble(k = k, share_lo = unname(quantile(s, 0.025)), share_hi = unname(quantile(s, 0.975)))
+})
+stopifnot(max(abs(unname(scen_wide$share_after[scen_wide$k > 0]) - share_fun(pv_share$qbar[[1]], pv_share$qbar[[2]], 1:3))) < 1e-6)
+scen_wide <- scen_wide |> left_join(share_ci, by = "k")
+# Share expected if fitness shortened mPFS and PPS by the same proportion: the PPS share of the baseline (60/40/0)
+share_equal <- base_vals[["PPS"]] / (base_vals[["mPFS"]] + base_vals[["PPS"]])
+# Expected mOS loss at 5% ECOG >=2 (55/40/5), quoted in the Discussion
+loss5 <- ratio_of(fits_P$mOS, c(E2p_10 = 0.5)) |>
+  transmute(months = base_vals[["mOS"]] * (1 - ratio), lo = base_vals[["mOS"]] * (1 - r_hi), hi = base_vals[["mOS"]] * (1 - r_lo))
+scen_wide |> select(Scenario, share_after, share_lo, share_hi)
+c(share_equal = share_equal)
+loss5
+
+# ECOG 1 block of Table 2: ECOG 1 patients replace ECOG 0 patients and no ECOG >=2 patients are enrolled
+# (60/40/0 to 50/50/0, 40/60/0 and 30/70/0), from the same baseline and models as the ECOG >=2 block
+scen1 <- tibble(Scenario = c("50% ECOG 1 (50/50/0)", "60% ECOG 1 (40/60/0)", "70% ECOG 1 (30/70/0)"), k = 1:3)
+scen1_res <- map_dfr(three, function(y) map_dfr(scen1$k, function(k) {
+  ratio_of(fits_P[[y]], c(E1_10 = k)) |> transmute(endpoint = y, k = k, ratio, r_lo, r_hi)
+})) |>
+  mutate(months = base_vals[endpoint] * ratio, lo = base_vals[endpoint] * r_lo, hi = base_vals[endpoint] * r_hi) |>
+  left_join(scen1, by = "k")
+# 95% CI of the share: draws of the ECOG 1 coefficients for mPFS and PPS from their joint distribution, as above
+pv_share1 <- pool_vec(fits_J_P, c("epmPFS:E1_10", "epPPS:E1_10"))
+draws_share1 <- mvn_draws(1e5, pv_share1$qbar, pv_share1$T)
+share1_ci <- map_dfr(1:3, function(k) {
+  s <- share_fun(draws_share1[, 1], draws_share1[, 2], k)
+  tibble(k = k, share_lo = unname(quantile(s, 0.025)), share_hi = unname(quantile(s, 0.975)))
+})
+scen1_wide <- scen1_res |> select(Scenario, k, endpoint, months) |> pivot_wider(names_from = endpoint, values_from = months) |>
+  mutate(d_mPFS = mPFS - base_vals[["mPFS"]], d_PPS = PPS - base_vals[["PPS"]], d_sum = d_mPFS + d_PPS,
+         share_after = d_PPS / d_sum) |>
+  left_join(share1_ci, by = "k")
+stopifnot(max(abs(scen1_wide$share_after - share_fun(pv_share1$qbar[[1]], pv_share1$qbar[[2]], 1:3))) < 1e-6)
+# P for each block: comparing the share with share_equal is the same test as PPS versus mPFS (the ratio of ratios of
+# Table S3), and it does not depend on the size of the shift, so one P value serves every row of a block
+p_block <- c(`ECOG ≥2` = res_contrast$p[res_contrast$measure == "ECOG ≥2"],
+             `ECOG 1` = res_contrast$p[res_contrast$measure == "ECOG 1"])
+scen1_wide |> select(Scenario, mPFS, PPS, d_mPFS, d_PPS, share_after, share_lo, share_hi)
+p_block
+# Data support for each mix, as in the app: reported arms within 10 percentage points of it on both shares
+mix_support <- tibble(mix = c("50/40/10", "40/40/20", "30/40/30", "50/50/0", "40/60/0", "30/70/0"),
+                      e1 = c(40, 40, 40, 50, 60, 70), e2 = c(10, 20, 30, 0, 0, 0)) |>
+  mutate(arms_within_10 = map2_int(e1, e2, ~ sum(abs(obs_pps$ECOG_1 - .x) <= 10 & abs(obs_pps$E2p - .y) <= 10)))
+mix_support
+```
+
+```{r table2}
+# Table 2 is laid out exactly as in the manuscript: the mix alone in the first column, the reference row
+# marked "(reference)", a heading row for each block, and the manuscript's caption and note
+cell_m <- function(y, kk, res = scen_res) with(filter(res, endpoint == y, k == kk),
+                               if (kk == 0) sprintf("%.1f", months) else sprintf("%.1f (%.1f–%.1f)", months, lo, hi))
+mix_of <- function(s) sub("^.*\\(([0-9/]+)\\)$", "\\1", s)   # "10% ECOG ≥2 (50/40/10)" -> "50/40/10"
+rows_tab2 <- function(wide, res) wide |>
+  mutate(mix = if_else(k == 0, paste(mix_of(Scenario), "(reference)"), mix_of(Scenario)),
+         `mPFS (95% CI)` = map_chr(k, ~ cell_m("mPFS", .x, res)),
+         `PPS (95% CI)` = map_chr(k, ~ cell_m("PPS", .x, res)),
+         `mOS (95% CI)` = map_chr(k, ~ cell_m("mOS", .x, res)),
+         `Change in mPFS` = if_else(k == 0, "–", fmt_signed(d_mPFS)),
+         `Change in PPS` = if_else(k == 0, "–", fmt_signed(d_PPS)),
+         `Share of loss after progression (95% CI)` = if_else(k == 0, "–", sprintf("%.0f%% (%.0f–%.0f%%)", 100 * share_after,
+                                                                                  100 * share_lo, 100 * share_hi))) |>
+  select(`ECOG 0/1/≥2 (%)` = mix, `mPFS (95% CI)`, `PPS (95% CI)`, `mOS (95% CI)`,
+         `Change in mPFS`, `Change in PPS`, `Share of loss after progression (95% CI)`)
+tab2_ref <- rows_tab2(filter(scen_wide, k == 0), scen_res)
+tab2_e2  <- rows_tab2(filter(scen_wide, k > 0), scen_res)
+tab2_e1  <- rows_tab2(scen1_wide, scen1_res)
+# A block's heading row: its label and, in the share column, the P value comparing the block's share with
+# share_equal (one value serves the whole block; see the scenarios chunk)
+block_heading <- function(label, p) {
+  cells <- c(label, rep("", ncol(tab2_ref) - 2), sprintf("vs %.0f%%: %s", 100 * share_equal, p_eq(p)))
+  as_tibble(setNames(as.list(cells), names(tab2_ref)))
+}
+tab2 <- bind_rows(tab2_ref,
+                  block_heading("ECOG 1 replacing ECOG 0", p_block[["ECOG 1"]]), tab2_e1,
+                  block_heading("ECOG ≥2 replacing ECOG 0", p_block[["ECOG ≥2"]]), tab2_e2)
+heading_rows <- c(2, 3 + nrow(tab2_e1))
+heading_labels <- tab2[[1]][heading_rows]
+tab2[[1]][heading_rows] <- ""   # the labels are put back below, across the first six columns, so they do not set column widths
+ft2 <- make_ft(tab2, caption = "Table 2. Expected survival (months) by ECOG mix, standardized to the 575 arms",
+               footer = sprintf(paste("In each block the added patients replace ECOG 0 patients (ECOG 1 patients with no ECOG ≥2 patients,",
+                                      "or ECOG ≥2 patients with ECOG 1 held at 40%%), and values are pooled over 20 imputations.",
+                                      "PPS is mOS minus mPFS at arm level (a difference of medians). Components may not sum exactly",
+                                      "because of rounding and separate models. Share of loss after progression = change in PPS/(change",
+                                      "in mPFS + change in PPS), calculated from unrounded estimates. Its 95%% CI comes from 100,000 draws",
+                                      "of the mPFS and PPS ratios from their joint distribution (Supplementary Methods S5); limits above",
+                                      "100%% arise when a draw lengthens mPFS. Had fitness shortened mPFS and PPS by the same proportion,",
+                                      "%.0f%% of the loss would have arisen after progression. P in each block's heading row compares",
+                                      "that block's share with %.0f%%; it is the same test as PPS versus mPFS (Table S3) and does not",
+                                      "depend on the size of the shift."),
+                                100 * share_equal, 100 * share_equal))
+# Each CI on its own line in the three survival headings, so no heading breaks inside "(95% CI)"
+ft2 <- set_header_labels(ft2, values = list(`mPFS (95% CI)` = "mPFS\n(95% CI)", `PPS (95% CI)` = "PPS\n(95% CI)",
+                                            `mOS (95% CI)` = "mOS\n(95% CI)"))
+for (r in seq_along(heading_rows)) {
+  ft2 <- compose(ft2, i = heading_rows[r], j = 1, part = "body", value = as_paragraph(heading_labels[r])) |>
+    merge_at(i = heading_rows[r], j = 1:(ncol(tab2) - 1), part = "body")
+}
+ft2 <- bold(ft2, i = heading_rows, j = 1, part = "body")
+# Column widths (inches) that keep every estimate, CI and P value on one line at the portrait text width; the
+# first column takes the rest, so "60/40/0 (reference)" wraps onto two lines
+w2 <- c(NA, 0.87, 1.08, 1.08, 0.62, 0.62, 1.16)
+w2[1] <- text_width[["portrait"]] - sum(w2[-1])
+ft2 <- width(ft2, j = seq_along(w2), width = w2, unit = "in")
+save_tab(ft2, "Table_2")
+ft2
+```
+
+```{r figure-s2, fig.width = 10, fig.height = 3.3}
+sc_long <- scen_wide |> select(Scenario, k, mPFS, PPS) |>
+  pivot_longer(c(mPFS, PPS), names_to = "clock", values_to = "months") |>
+  mutate(Scenario = factor(Scenario, levels = rev(scen$Scenario)), clock = factor(clock, levels = c("mPFS", "PPS")),
+         lab_col = vapply(as.character(clock), function(k) label_ink(col[[k]]), character(1)))
+# Two aligned columns to the right of the bars: the total (mPFS + PPS) with its change from the 60/40/0 arm,
+# and the share of that change that arises after progression. One small header per column replaces the
+# words repeated on every row.
+x_tot <- max(scen_wide$mPFS + scen_wide$PPS) + 0.8
+x_shr <- x_tot + 4.4
+totals <- scen_wide |>
+  mutate(Scenario = factor(Scenario, levels = rev(scen$Scenario)), total = mPFS + PPS,
+         lab_tot = if_else(k == 0, sprintf("%.1f", total), sprintf("%.1f (%s)", total, fmt_signed(d_sum))),
+         lab_shr = if_else(k == 0, "\u2013", sprintf("%.0f%%", 100 * share_after)))
+heads <- tibble(x = c(x_tot, x_shr), y = nrow(scen_wide) + 0.42,
+                lab = c("Total, months\n(change)", "Share of loss\nafter progression"))
+figS2 <- ggplot(sc_long, aes(y = Scenario, x = months, fill = clock)) +
+  geom_col(width = 0.62, color = "white", linewidth = 0.7, position = position_stack(reverse = TRUE)) +
+  geom_text(aes(label = sprintf("%.1f", months), color = lab_col),
+            position = position_stack(vjust = 0.5, reverse = TRUE), size = 3.1, family = "Arial") +
+  scale_color_identity() +
+  geom_text(data = totals, aes(y = Scenario, x = x_tot, label = lab_tot), inherit.aes = FALSE,
+            hjust = 0, size = 3.1, color = col$ink, family = "Arial") +
+  geom_text(data = totals, aes(y = Scenario, x = x_shr, label = lab_shr), inherit.aes = FALSE,
+            hjust = 0, size = 3.1, color = col$ink, family = "Arial") +
+  geom_text(data = heads, aes(x = x, y = y, label = lab), inherit.aes = FALSE, hjust = 0, vjust = 0,
+            lineheight = 0.95, size = 2.9, color = col$ink2, family = "Arial") +
+  scale_fill_manual(values = c(mPFS = col$mPFS, PPS = col$PPS),
+                    labels = c(mPFS = "mPFS", PPS = "PPS (mOS \u2212 mPFS)"), name = NULL) +
+  scale_x_continuous(breaks = c(0, 10, 20), limits = c(0, x_shr + 4.6), expand = expansion(mult = c(0, 0))) +
+  scale_y_discrete(expand = expansion(add = c(0.6, 1.15))) +
+  coord_cartesian(clip = "off") +
+  labs(x = "Months", y = NULL) +
+  theme_pps() + theme(panel.grid.major.y = element_blank(),
+                      axis.title.x = element_text(hjust = 10 / (x_shr + 4.6)))   # centered at 10 months
+save_fig(figS2, "Figure_S2", 10, 3.3)
+figS2
+```
+
+**Figure S2. Most of the survival shortfall in less fit populations arises after progression.** Expected mPFS (blue) and PPS (pink) for arms enrolling 0, 10, 20 and 30% ECOG ≥2 patients (ECOG 0/1/≥2 mixes on the y-axis), with ECOG 1 held at 40% and ECOG ≥2 patients replacing ECOG 0 patients. Values are standardized to the `r n_pps` analyzed arms and pooled over `r params$m` imputations; the bar length, mPFS + PPS, is close to the expected mOS from its own model (Table 2). Numbers in the bars are months. On the right: the total (mPFS + PPS) in months, with its change relative to the 60/40/0 arm, and the share of that loss that arises after progression (change in PPS divided by the change in mPFS + PPS).
+
+# Temporal trends: per-decade change with and without adjustment for fitness (Table S5)
+
+ECOG ≥2 enrollment fell over the three decades (Table 1, Figure 1B), while PPS and mOS rose and mPFS did not (Figure 1C, unadjusted trends). This section asks how much of the per-decade rise in each endpoint is accounted for by fitter enrollment, by comparing the per-decade ratio with and without the fitness terms. It is a descriptive decomposition, not a mediation estimate.
+
+```{r temporal-trends}
+# The models without and with the fitness terms are fitted jointly (the data stacked twice, every term specific
+# to its model), so that the two per-decade coefficients have a covariance. This gives a 95% CI for the share of
+# the per-decade log ratio accounted for by fitness (draws) and a test of whether adding the fitness terms changed
+# the per-decade ratio.
+stack_spec <- function(d) {
+  a <- d; a$spec <- "without"; a$E1w <- 0; a$E2w <- 0
+  b <- d; b$spec <- "with";    b$E1w <- b$E1_10; b$E2w <- b$E2p_10
+  out <- bind_rows(a, b); out$spec <- factor(out$spec, levels = c("without", "with"))
+  out
+}
+T_list <- lapply(ana_list, stack_spec)
+f_T <- function(y) as.formula(paste(y, "~ 0 + spec + spec:(Subtype + Line + Decade + Class + Size3) + E1w + E2w"))
+nm_T <- c("specwithout:Decade", "specwith:Decade")
+trend_res <- map_dfr(three, function(y) {
+  mi <- mi_fit(T_list, f_T(y), Gamma(link = "log"))
+  without <- ratio_of(mi, setNames(1, nm_T[1])); with_f <- ratio_of(mi, setNames(1, nm_T[2]))
+  stopifnot(abs(with_f$est - ratio_of(fits_P[[y]], c(Decade = 1))$est) < 1e-6)   # same as the separate model
+  pv <- pool_vec(mi, nm_T); dr <- mvn_draws(1e5, pv$qbar, pv$T)
+  acc <- 1 - dr[, 2] / dr[, 1]; chg <- pool_lc(mi, setNames(c(1, -1), nm_T))
+  tibble(endpoint = y,
+         `Per decade, without fitness` = fmt_ratio(without$ratio, without$r_lo, without$r_hi, near1 = "exact"),
+         `Per decade, with ECOG 1 and ECOG ≥2` = fmt_ratio(with_f$ratio, with_f$r_lo, with_f$r_hi, near1 = "exact"),
+         `Share of the log ratio accounted for by fitness` =
+           if (without$p < 0.05) sprintf("%.0f%% (%.0f–%.0f%%); %s", 100 * (1 - with_f$est / without$est),
+                                         100 * quantile(acc, 0.025), 100 * quantile(acc, 0.975), p_eq(chg$p)) else "– (no trend)",
+         est_without = without$est, est_with = with_f$est, p_without = without$p,
+         acc_lo = unname(quantile(acc, 0.025)), acc_hi = unname(quantile(acc, 0.975)), p_change = chg$p)
+})
+# PPS vs mPFS: per-decade ratios without the fitness terms, compared in one model of both outcomes
+trend_contrast <- contrast_of(mi_fit(J_list, as.formula(paste(".y ~ 0 + ep + ep:(", covs, ")")), Gamma(link = "log")), "Decade")
+# Change in the ECOG >=2 share per decade: linear regression across the 575 arms, trial-clustered SEs, pooled
+e2_trend <- pool_lc(mi_fit(ana_list, E2p ~ Decade, gaussian()), c(Decade = 1))
+tabS5 <- trend_res |> select(endpoint:`Share of the log ratio accounted for by fitness`) |> rename(Endpoint = endpoint)
+ftS5 <- make_ft(tabS5, landscape = TRUE, caption = "Table S5. Per-decade change in mPFS, PPS and mOS with and without adjustment for population fitness",
+                footer = c("Ratios of means per decade of publication year (95% CI), adjusted for subtype, line, treatment class and number of agents, without and with %ECOG 1 and %ECOG ≥2; gamma GLMs with log link; trial-clustered SEs; 20 imputations.",
+                           sprintf("Across the 575 arms the share of ECOG ≥2 patients changed by %s percentage points per decade (95%% CI %s to %s; linear regression with trial-clustered SEs, pooled over imputations).",
+                                   minus1(e2_trend$est), minus1(e2_trend$lo), minus1(e2_trend$hi)),
+                           "Share of the log ratio accounted for by fitness = 1 − (log ratio with fitness terms)/(log ratio without), shown where the trend without fitness terms had P < 0.05; it is descriptive, not a mediation estimate. 95% CI from 100,000 draws of the two per-decade coefficients from a joint fit of both models (Supplementary Methods S6); P tests whether adding the fitness terms changed the per-decade ratio.",
+                           sprintf("PPS vs mPFS, per decade without fitness terms: ratio of ratios %s; %s (one model of both outcomes, Supplementary Methods S4).",
+                                   fmt_ratio(trend_contrast$ratio, trend_contrast$r_lo, trend_contrast$r_hi, near1 = "exact"), p_eq(trend_contrast$p))))
+save_tab(ftS5, "Table_S5", landscape = TRUE)
+ftS5
+```
+
+# Robustness and within-trial analyses (Table S6)
+
+```{r robustness}
+multi_ids <- pps |> filter(ECOG_obs) |> count(PMID) |> filter(n >= 2) |> pull(PMID)
+shift_list <- lapply(ana_list, function(d) {           # MNAR: imputed compositions 10 points less fit
+  s <- ifelse(d$ECOG_obs, 0, pmin(10, d$E0))
+  d$E2 <- d$E2 + s
+  derive_ecog(d)
+})
+variants <- list(
+  list(label = "Primary analysis", dl = ana_list),
+  list(label = "Also adjusted for ORR (two-clock specification)", dl = ana_list, extra = "I(ORR / 10)"),
+  list(label = "Also adjusted for median age", dl = ana_list, extra = "I(Age / 10)"),
+  list(label = "Weighted by arm size", dl = ana_list, weights = "N"),
+  list(label = sprintf("Excluding arms reporting TTP (%d arms)", sum(pps$TTP == "No")), dl = ana_list,
+       keep = function(d) d$TTP == "No"),
+  list(label = sprintf("Arms with reported ECOG only (%d arms)", sum(pps$ECOG_obs)), dl = ana_list,
+       keep = function(d) d$ECOG_obs),
+  list(label = sprintf("Complete cases: ECOG, subtype and line reported (%d arms)",
+                       sum(pps$ECOG_obs & !is.na(pps$Subtype) & !is.na(pps$Line))), dl = ana_list,
+       keep = function(d) d$ECOG_obs & d$Sub_obs & d$Line_obs),          # no imputed value enters the model
+  list(label = "Imputed compositions shifted 10 points from ECOG 0 to ECOG ≥2", dl = shift_list),
+  list(label = sprintf("Within trials: trial fixed effects (%d arms, %d trials with reported ECOG)",
+                       sum(pps$ECOG_obs & pps$PMID %in% multi_ids), length(multi_ids)),
+       dl = ana_list, keep = function(d) d$ECOG_obs & d$PMID %in% multi_ids, fe = TRUE)
+)
+run_variant <- function(v, y) {
+  fe_covs <- "Subtype + Line + Class + Size3 + factor(PMID)"
+  fP <- if (isTRUE(v$fe)) as.formula(paste(y, "~ E1_10 + E2p_10 +", fe_covs)) else f_P(y, v$extra)
+  fW <- if (isTRUE(v$fe)) as.formula(paste(y, "~ wECOG_01 +", fe_covs)) else f_W(y, v$extra)
+  mP <- mi_fit(v$dl, fP, Gamma(link = "log"), keep = v$keep, weights = v$weights)
+  mW <- mi_fit(v$dl, fW, Gamma(link = "log"), keep = v$keep, weights = v$weights)
+  bind_rows(ratio_of(mP, c(E1_10 = 1)) |> mutate(measure = "ECOG 1"),
+            ratio_of(mP, c(E2p_10 = 1)) |> mutate(measure = "ECOG ≥2"),
+            ratio_of(mW, c(wECOG_01 = 1)) |> mutate(measure = "wECOG")) |>
+    mutate(endpoint = y, variant = v$label)
+}
+rob <- map_dfr(variants, function(v) map_dfr(two, ~ run_variant(v, .x)))
+# PPS vs mPFS for ECOG >=2 in every analysis (one model of both outcomes, same adjustment, weights and arms)
+run_contrast <- function(v) {
+  adj <- if (isTRUE(v$fe)) "Subtype + Line + Class + Size3 + factor(PMID)" else paste(c(covs, v$extra), collapse = " + ")
+  mi <- mi_fit(lapply(v$dl, stack_ep), f_J("E1_10 + E2p_10", adj), Gamma(link = "log"), keep = v$keep, weights = v$weights)
+  contrast_of(mi, "E2p_10") |> mutate(variant = v$label)
+}
+rob_contrast <- map_dfr(variants, run_contrast)
+stopifnot(abs(rob_contrast$est[1] - res_contrast$est[res_contrast$measure == "ECOG ≥2"]) < 1e-9)   # primary = main result
+rob_contrast |> transmute(variant, ratio = round(ratio, 3), r_lo = round(r_lo, 3), r_hi = round(r_hi, 3), p = signif(p, 3))
+tabS6 <- rob |>
+  mutate(cell = fmt_ratio(ratio, r_lo, r_hi, near1 = "exact"), col = paste(endpoint, measure, sep = ": ")) |>
+  select(Analysis = variant, col, cell) |>
+  pivot_wider(names_from = col, values_from = cell) |>
+  left_join(rob_contrast |> transmute(Analysis = variant, `PPS/mPFS: ECOG ≥2` = fmt_ratio(ratio, r_lo, r_hi, near1 = "exact")),
+            by = "Analysis") |>
+  mutate(Analysis = factor(Analysis, levels = map_chr(variants, "label"))) |> arrange(Analysis) |>
+  mutate(Analysis = as.character(Analysis))
+ftS6 <- make_ft(tabS6, landscape = TRUE, caption = "Table S6. Robustness and within-trial analyses of fitness and mPFS or PPS",
+                footer = c("Ratios of means (95% CI) per 10 percentage points of ECOG 1 or ECOG ≥2 (replacing ECOG 0; same model) and per 0.1 wECOG (separate model); gamma GLMs with log link; trial-clustered SEs; 20 imputations.",
+                           "PPS/mPFS: PPS ratio divided by mPFS ratio for ECOG ≥2, from one model of both outcomes (Supplementary Methods S4); below 1 means a stronger association with PPS.",
+                           "Complete cases: arms with reported ECOG composition, subtype and line of therapy, so no imputed value enters the model.",
+                           "Shifted compositions: in arms without reported ECOG, 10 percentage points (or all ECOG 0 patients, if fewer) moved from ECOG 0 to ECOG 2 after imputation, assuming non-reporting arms were less fit.",
+                           "Within trials: arms with reported ECOG in trials contributing two or more such arms; trial fixed effects absorb publication year, setting and conduct, so the estimates rest on within-trial differences in ECOG mix only.",
+                           near1_note))
+save_tab(ftS6, "Table_S6", landscape = TRUE)
+ftS6
+
+# How much the ECOG mix varies inside the trials of the within-trial analysis: range across each trial's arms
+wt_range <- pps |> filter(ECOG_obs, PMID %in% multi_ids) |> mutate(E2p = ECOG_2 + ECOG_3) |>
+  group_by(PMID) |> summarize(r_E2 = diff(range(E2p)), r_E1 = diff(range(ECOG_1))) |>
+  summarize(trials = n(), median_range_E2 = median(r_E2), median_range_E1 = median(r_E1))
+wt_range
+```
+
+# Effect modification by treatment class and number of agents (exploratory)
+
+Do the fitness associations differ by treatment? Each fitness term gets its own slope in chemotherapy arms and in other arms (chemo-targeted, targeted or endocrine-based) and, in separate models, in arms with one, two, and three or more agents. The covariates keep common effects, and the imputations, trial-clustered SEs and pooling are those of the primary models. P for interaction is the test of the fitness-by-stratum terms: 1 df for treatment class and 2 df for number of agents (pooled D1 test). The results are quoted in the text only (Results; Supplementary Methods S7): this section makes no figure or table.
+
+```{r effect-modification}
+# Strata: one indicator per non-reference stratum, so that each arm belongs to exactly one stratum
+em_specs <- list(
+  "Treatment class"  = list(levels = c("Chemotherapy", "Other"),
+                            ind = function(d) tibble(k2 = as.numeric(d$Class != "Chemotherapy"))),
+  "Number of agents" = list(levels = c("1 agent", "2 agents", "3+ agents"),
+                            ind = function(d) tibble(k2 = as.numeric(d$Size3 == "2 agents"),
+                                                     k3 = as.numeric(d$Size3 == "3+ agents"))))
+em_expo <- c("ECOG 1" = "E1_10", "ECOG ≥2" = "E2p_10", "wECOG" = "wECOG_01")
+
+em_fit <- function(sp) {
+  ks <- names(sp$ind(ana_list[[1]]))
+  aug <- lapply(ana_list, function(d) {
+    I <- sp$ind(d)
+    stopifnot(all(rowSums(as.matrix(I)) <= 1))
+    d <- bind_cols(d, I)
+    for (k in ks) for (e in em_expo) d[[paste0(e, "_x_", k)]] <- d[[e]] * d[[k]]   # fitness-by-stratum terms
+    d
+  })
+  map_dfr(endpoints, function(y) {
+    fP <- mi_fit(aug, f_P(y, paste(c(outer(em_expo[1:2], ks, paste, sep = "_x_")), collapse = " + ")),
+                 fam[[y]], keep = keep_for[[y]])
+    fW <- mi_fit(aug, f_W(y, paste(paste(em_expo[["wECOG"]], ks, sep = "_x_"), collapse = " + ")),
+                 fam[[y]], keep = keep_for[[y]])
+    map_dfr(names(em_expo), function(m) {
+      e <- em_expo[[m]]; fit <- if (m == "wECOG") fW else fP
+      int <- paste(e, ks, sep = "_x_")
+      p_int <- if (length(int) == 1) pool_lc(fit, setNames(1, int))$p else pool_wald(fit, int)$p
+      map_dfr(seq_along(sp$levels), function(j) {   # stratum ratio: the reference slope plus that stratum's term
+        L <- if (j == 1) setNames(1, e) else setNames(c(1, 1), c(e, int[j - 1]))
+        ratio_of(fit, L) |> mutate(stratum = sp$levels[j])
+      }) |> mutate(endpoint = y, measure = m, p_int = p_int)
+    })
+  })
+}
+res_em <- map_dfr(em_specs, em_fit, .id = "modifier") |>
+  mutate(endpoint = factor(endpoint, levels = endpoints), measure = factor(measure, levels = names(em_expo)))
+
+# Arms in each stratum (all outcomes; ORR models use the arms with reported ORR)
+em_n <- map_dfr(names(em_specs), function(s) {
+  d <- ana_list[[1]]; I <- as.matrix(em_specs[[s]]$ind(d))
+  st <- factor(em_specs[[s]]$levels[1 + drop(I %*% seq_len(ncol(I)))], levels = em_specs[[s]]$levels)
+  tibble(modifier = s, stratum = levels(st), arms = as.vector(table(st)), arms_ORR = as.vector(table(st[d$ORR_obs])))
+})
+stopifnot(all(tapply(em_n$arms, em_n$modifier, sum) == nrow(ana_list[[1]])))
+em_n
+
+# Ratio (95% CI) per 10 points (per 0.1 for wECOG) in each stratum, and P for interaction
+res_em |> mutate(cell = fmt_ratio(ratio, r_lo, r_hi, near1 = "exact")) |>
+  select(modifier, measure, stratum, endpoint, cell) |>
+  pivot_wider(names_from = endpoint, values_from = cell) |> as.data.frame()   # printed whole
+res_em |> distinct(modifier, measure, endpoint, p_int) |> mutate(p_int = sprintf("%.3f", p_int)) |>
+  pivot_wider(names_from = endpoint, values_from = p_int) |> as.data.frame()
+
+em_rng <- res_em |> distinct(modifier, measure, endpoint, p_int) |> group_by(modifier) |>
+  summarize(tests = n(), p_min = min(p_int), p_max = max(p_int), .groups = "drop")
+em_rng
+```
+
+`r with(em_rng, sprintf("P for interaction ranged from %.2f to %.2f for treatment class and from %.2f to %.2f for number of agents (%d tests each: three fitness measures by four outcomes)", p_min[modifier == "Treatment class"], p_max[modifier == "Treatment class"], p_min[modifier == "Number of agents"], p_max[modifier == "Number of agents"], tests[1]))`; `r if (min(em_rng$p_min) >= 0.05) "no association differed detectably between strata. These tests have limited power, particularly where few arms enrolled many ECOG ≥2 patients, so the data are compatible with modest differences." else "at least one P value is below 0.05, so the text should report which association differs."`
+
+# Estimates for the ECOG-mix calculator (Shiny app)
+
+The Shiny app in `r params$app_dir`/ compares the expected mPFS, PPS and mOS of two ECOG mixes with the primary models of this document. It reads one file, `model_estimates.rds`, written by the chunk below, and needs neither this document, the dataset nor the imputation to run. The file holds, for the two fitness terms of each model, the pooled estimates with their within- and between-imputation covariances (so that the app applies Rubin's rules with Barnard-Rubin degrees of freedom to any pair of mixes), the standardized baseline of Table 2, the reported ECOG compositions (two percentages per arm, for the support check) and the spread of observed around expected values.
+
+```{r app-export}
+mi_parts <- function(mi, nm) {   # pooled estimates with within- (Ubar) and between-imputation (B) covariances
+  Q <- do.call(rbind, lapply(mi, function(x) x$b[nm]))
+  list(terms = nm, qbar = colMeans(Q),
+       Ubar = Reduce(`+`, lapply(mi, function(x) x$V[nm, nm, drop = FALSE])) / nrow(Q),
+       B = cov(Q), m = nrow(Q), dfcom = mi[[1]]$G - 1)
+}
+fit_terms <- c("E1_10", "E2p_10")
+# Spread of observed around expected values in the primary models (observed/expected, pooled over imputations)
+app_scatter <- map_dfr(three, function(y) {
+  r <- unlist(lapply(fits_P[[y]], function(x) x$fit$y / fitted(x$fit)))
+  tibble(endpoint = y, q025 = unname(quantile(r, 0.025)), q16 = unname(quantile(r, 0.16)),
+         q84 = unname(quantile(r, 0.84)), q975 = unname(quantile(r, 0.975)))
+})
+app_model <- list(
+  created = format(Sys.Date()), source = "ECOG_PPS_analysis.Rmd",
+  cohort = list(arms = n_pps, trials = G_trials, arms_ecog_reported = nrow(obs_pps), years = range(pps$Year),
+                imputations = params$m),
+  endpoints = setNames(lapply(endpoints, function(y) mi_parts(fits_P[[y]], fit_terms)), endpoints),
+  joint = mi_parts(fits_J_P, c("epmPFS:E1_10", "epmPFS:E2p_10", "epPPS:E1_10", "epPPS:E2p_10")),
+  baseline = list(mix = c(ECOG0 = 60, ECOG1 = 40, ECOG2plus = 0), months = base_vals),
+  observed = data.frame(E1 = obs_pps$ECOG_1, E2 = obs_pps$E2p),
+  scatter = as.data.frame(app_scatter),
+  draws = list(n = 1e5, seed = params$seed))
+
+# Check: the exported pieces reproduce the pooled estimate and standard error of a Table 2 contrast (20% ECOG >=2, mOS)
+chk_app <- with(app_model$endpoints$mOS, {
+  L <- c(0, 2); c(est = sum(L * qbar), se = sqrt(drop(L %*% (Ubar + (1 + 1 / m) * B) %*% L)))
+})
+chk_ref <- pool_lc(fits_P$mOS, c(E2p_10 = 2))
+stopifnot(abs(chk_app[["est"]] - chk_ref$est) < 1e-10, abs(chk_app[["se"]] - chk_ref$se) < 1e-10)
+
+dir.create(params$app_dir, showWarnings = FALSE, recursive = TRUE)
+saveRDS(app_model, file.path(params$app_dir, "model_estimates.rds"))
+app_scatter |> mutate(across(where(is.numeric), ~ round(.x, 2)))
+```
+
+`model_estimates.rds` was written to `r params$app_dir`/ (`r format(file.size(file.path(params$app_dir, "model_estimates.rds")), big.mark = ",")` bytes). Observed values scatter widely around the expected ones: 95% of the observed mOS values lay between `r sprintf("%.2f and %.2f", app_scatter$q025[app_scatter$endpoint == "mOS"], app_scatter$q975[app_scatter$endpoint == "mOS"])` times the value expected from the primary model, so the app compares ECOG mixes and does not forecast the result of a single trial.
+
+# Summary of the main numbers
+
+```{r key-numbers, include = FALSE}
+g <- function(m, e) filter(res_main, measure == m, endpoint == e)
+e2_pps <- g("ECOG ≥2", "PPS"); e2_pfs <- g("ECOG ≥2", "mPFS"); e2_orr <- g("ECOG ≥2", "ORR"); e2_os <- g("ECOG ≥2", "mOS")
+e1_pps <- g("ECOG 1", "PPS"); e1_pfs <- g("ECOG 1", "mPFS")
+w_pps <- g("wECOG", "PPS"); w_pfs <- g("wECOG", "mPFS")
+es_pps <- g("Equal-spacing test", "PPS"); es_pfs <- g("Equal-spacing test", "mPFS")
+cvv <- function(y, m) cv_res$mean[cv_res$y == y & cv_res$model == m]
+s20 <- filter(scen_wide, k == 2)
+fe_row <- filter(rob, grepl("^Within", variant))
+cc_row <- filter(rob, grepl("^Complete cases", variant))
+orr_row <- filter(rob, grepl("ORR", variant))
+# In running text a limit just inside 1 is written 0.99 (or 1.01), as in the manuscript; the tables give three decimals.
+fmt_ratio_text <- function(est, lo, hi) fmt_ratio(est, lo, hi, near1 = "side")
+rc <- function(m) with(filter(res_contrast, measure == m), paste0(fmt_ratio_text(ratio, r_lo, r_hi), ", ", p_eq(p)))
+rr <- function(x) paste0(fmt_ratio_text(x$ratio, x$r_lo, x$r_hi), ", ", p_eq(x$p))
+wt_c <- filter(rob_contrast, grepl("^Within", variant))
+st_pps <- filter(shape_tests, endpoint == "PPS"); st_pfs <- filter(shape_tests, endpoint == "mPFS")
+shr <- function(kk) with(filter(scen_wide, k == kk), sprintf("%.0f%% (%.0f–%.0f%%)", 100 * share_after, 100 * share_lo, 100 * share_hi))
+shr1 <- function(kk) with(filter(scen1_wide, k == kk), sprintf("%.0f%% (%.0f–%.0f%%)", 100 * share_after, 100 * share_lo, 100 * share_hi))
+mos1 <- function(kk) with(filter(scen1_res, endpoint == "mOS", k == kk), sprintf("%.1f (%.1f–%.1f)", months, lo, hi))
+tr <- function(y) filter(trend_res, endpoint == y)
+em_p <- function(m) with(filter(em_rng, modifier == m), sprintf("%.2f–%.2f", p_min, p_max))
+f1 <- function(s) with(filter(fig1_trends, series == s),   # change per decade drawn in Figure 1B and 1C
+  if (panel == "B") sprintf("%s (95%% CI %s to %s)", minus1(est), minus1(lo), minus1(hi)) else sprintf("%.2f (95%% CI %.2f–%.2f)", est, lo, hi))
+```
+
+- **Choice of measure.** `r fmt_n_pct(rule$any_ECOG2, rule$arms_reported)` of arms with reported ECOG enrolled any ECOG ≥2 patients and `r fmt_n_pct(rule$ECOG2_10plus, rule$arms_reported)` enrolled 10% or more, so the pre-specified rule selects the ECOG percentages. Equal-spacing test for PPS: `r fmt_ratio_text(es_pps$ratio, es_pps$r_lo, es_pps$r_hi)`, P = `r fmt_p(es_pps$p)`; for mPFS: `r fmt_ratio_text(es_pfs$ratio, es_pfs$r_lo, es_pfs$r_hi)`, P = `r fmt_p(es_pfs$p)`. Cross-validated R² for log PPS: covariates only `r sprintf("%.3f", cvv("PPS", "Covariates only"))`, + wECOG `r sprintf("%.3f", cvv("PPS", "+ wECOG"))`, + ECOG 1 and ECOG ≥2 `r sprintf("%.3f", cvv("PPS", "+ ECOG 1 and ECOG ≥2 (linear)"))`.
+- **ECOG ≥2, per 10 percentage points replacing ECOG 0:** ORR `r fmt_ratio_text(e2_orr$ratio, e2_orr$r_lo, e2_orr$r_hi)`, mPFS `r fmt_ratio_text(e2_pfs$ratio, e2_pfs$r_lo, e2_pfs$r_hi)`, PPS `r fmt_ratio_text(e2_pps$ratio, e2_pps$r_lo, e2_pps$r_hi)`, mOS `r fmt_ratio_text(e2_os$ratio, e2_os$r_lo, e2_os$r_hi)`.
+- **ECOG ≥2, per 20 percentage points replacing ECOG 0** (the 10-point ratio and limits squared, as in Figure 2): PPS `r fmt_ratio_text(e2_pps$ratio^2, e2_pps$r_lo^2, e2_pps$r_hi^2)`, mOS `r fmt_ratio_text(e2_os$ratio^2, e2_os$r_lo^2, e2_os$r_hi^2)`, mPFS `r fmt_ratio_text(e2_pfs$ratio^2, e2_pfs$r_lo^2, e2_pfs$r_hi^2)`, ORR `r fmt_ratio_text(e2_orr$ratio^2, e2_orr$r_lo^2, e2_orr$r_hi^2)`.
+- **ECOG 1, per 10 percentage points replacing ECOG 0:** mPFS `r fmt_ratio_text(e1_pfs$ratio, e1_pfs$r_lo, e1_pfs$r_hi)` (`r p_eq(e1_pfs$p)`; upper limit `r sprintf("%.3f", e1_pfs$r_hi)`), PPS `r fmt_ratio_text(e1_pps$ratio, e1_pps$r_lo, e1_pps$r_hi)`.
+- **wECOG, per 0.1:** mPFS `r fmt_ratio_text(w_pfs$ratio, w_pfs$r_lo, w_pfs$r_hi)` (`r p_eq(w_pfs$p)`; upper limit `r sprintf("%.3f", w_pfs$r_hi)`), PPS `r fmt_ratio_text(w_pps$ratio, w_pps$r_lo, w_pps$r_hi)`. Per 0.5 (the contrast used in the two-clock paper): PPS `r sprintf("%.2f", w_pps$ratio^5)` and mPFS `r sprintf("%.2f", w_pfs$ratio^5)` in the primary models; with ORR added, as in the two-clock specification, PPS `r with(filter(orr_row, endpoint == "PPS", measure == "wECOG"), sprintf("%.2f", ratio^5))` and mPFS `r with(filter(orr_row, endpoint == "mPFS", measure == "wECOG"), sprintf("%.2f", ratio^5))`.
+- **Expected survival (Table 2).** Moving from no ECOG ≥2 patients to 20% changes mPFS by `r fmt_signed(s20$d_mPFS)` months and PPS by `r fmt_signed(s20$d_PPS)` months; `r sprintf("%.0f%%", 100 * s20$share_after)` of the combined loss arises after progression.
+- **PPS vs mPFS (ratio of ratios; one model of both outcomes).** ECOG ≥2 `r rc("ECOG ≥2")`; ECOG 1 `r rc("ECOG 1")`; wECOG `r rc("wECOG")`; at the 10% cut `r rr(res_10_contrast)`; within trials `r rr(wt_c)`; across all analyses of Table S6 from `r sprintf("%.2f", min(rob_contrast$ratio))` to `r sprintf("%.2f", max(rob_contrast$ratio))`, upper limits from `r sprintf("%.2f", min(rob_contrast$r_hi))` to `r sprintf("%.2f", max(rob_contrast$r_hi))`.
+- **Share of the mOS loss after progression (Table 2).** 10% ECOG ≥2 `r shr(1)`, 20% `r shr(2)`, 30% `r shr(3)`; `r sprintf("%.0f%%", 100 * share_equal)` if fitness shortened mPFS and PPS by the same proportion. Expected mOS loss at 5% ECOG ≥2: `r sprintf("%.2f months (95%% CI %.2f–%.2f)", loss5$months, loss5$lo, loss5$hi)`.
+- **ECOG 1 block of Table 2 (ECOG 1 patients replacing ECOG 0 patients, no ECOG ≥2).** Expected mOS `r sprintf("%.1f", base_vals[["mOS"]])` months at 60/40/0, `r mos1(1)` at 50/50/0, `r mos1(2)` at 40/60/0 and `r mos1(3)` at 30/70/0. Share of the loss after progression `r shr1(1)`, `r shr1(2)` and `r shr1(3)`; against `r sprintf("%.0f%%", 100 * share_equal)`, `r p_eq(p_block[["ECOG 1"]])` (ECOG ≥2 block `r p_eq(p_block[["ECOG ≥2"]])`). Reported arms within 10 points of each mix on both shares: `r paste(sprintf("%s %d", mix_support$mix, mix_support$arms_within_10), collapse = ", ")`.
+- **Shape (Table S4).** Departure from log-linearity: PPS `r p_eq(st_pps$p_nonlinear)`, mPFS `r p_eq(st_pfs$p_nonlinear)`. PPS ratio per 10 points below 10% ECOG ≥2 `r st_pps$below` and at 10% or more `r st_pps$above` (change of slope `r p_eq(st_pps$p_change)`); mPFS `r st_pfs$below` and `r st_pfs$above` (`r p_eq(st_pfs$p_change)`). PPS ratio at 20% and 40% ECOG ≥2 under the log-linear model: `r sprintf("%.2f and %.2f", e2_pps$ratio^2, e2_pps$ratio^4)`; from the spline: `r with(filter(curves, panel == "ECOG \u22652", endpoint == "PPS", x %in% c(20, 40)), paste(sprintf("%.2f", ratio), collapse = " and "))`.
+- **Bootstrap CIs (2,000 samples of trials).** Spearman rₛ(%ECOG 1, %ECOG ≥2) = `r bci("ECOG1_vs_ECOG2")`; rₛ(wECOG, %ECOG ≥2) = `r bci("wECOG_vs_ECOG2")`; rₛ(wECOG, %ECOG 1) = `r bci("wECOG_vs_ECOG1")`; median share of mOS after progression `r bci("median_PPS_share_of_mOS", 1, 100)`%.
+- **Temporal trends (Table S5).** The per-decade PPS ratio is `r tabS5[[2]][tabS5$Endpoint == "PPS"]` without the fitness terms and `r tabS5[[3]][tabS5$Endpoint == "PPS"]` with them; fitness accounts for `r sprintf("%.0f%% (95%% CI %.0f–%.0f%%)", 100 * (1 - tr("PPS")$est_with / tr("PPS")$est_without), 100 * tr("PPS")$acc_lo, 100 * tr("PPS")$acc_hi)` of the log ratio (`r p_eq(tr("PPS")$p_change)` for the change); for mOS `r sprintf("%.0f%% (%.0f–%.0f%%)", 100 * (1 - tr("mOS")$est_with / tr("mOS")$est_without), 100 * tr("mOS")$acc_lo, 100 * tr("mOS")$acc_hi)`, `r p_eq(tr("mOS")$p_change)`. PPS vs mPFS per decade without fitness terms: ratio of ratios `r rr(trend_contrast)`. The ECOG ≥2 share changed by `r sprintf("%.1f (%.1f to %.1f)", e2_trend$est, e2_trend$lo, e2_trend$hi)` percentage points per decade.
+- **Trends over publication time (Figure 1B and 1C; linear trends across arms, trial-clustered SEs, unadjusted).** Among the arms with reported ECOG, the mean share of patients changed per decade by `r f1("ECOG ≥2")` percentage points for ECOG ≥2, `r f1("ECOG 0")` for ECOG 0 and `r f1("ECOG 1")` for ECOG 1. Across all analyzed arms, the ratio of means per decade was `r f1("PPS")` for PPS, `r f1("mOS")` for mOS and `r f1("mPFS")` for mPFS.
+- **Distribution checks (Supplementary Methods S4).** Skewness `r with(dist_check, paste(sprintf("%s %.2f", endpoint, skew), collapse = ", "))`; on the log scale `r with(dist_check, paste(sprintf("%s %.2f", endpoint, skew_log), collapse = ", "))`. SD from the lowest to the highest tenth of the fitted mean: `r with(dist_check, paste(sprintf("%s %.1f to %.1f months", endpoint, sd_low_tenth, sd_high_tenth), collapse = "; "))`. Variance power: `r with(dist_check, paste(sprintf("%s %.2f", endpoint, var_power), collapse = ", "))`.
+- **Within trials** (trial fixed effects): PPS per 10 points ECOG ≥2 `r with(filter(fe_row, endpoint == "PPS", measure == "ECOG ≥2"), fmt_ratio_text(ratio, r_lo, r_hi))`; mPFS `r with(filter(fe_row, endpoint == "mPFS", measure == "ECOG ≥2"), fmt_ratio_text(ratio, r_lo, r_hi))`. Within these `r wt_range$trials` trials the ECOG mix varied little: the median range across a trial's arms was `r sprintf("%.1f", wt_range$median_range_E2)` percentage points for ECOG ≥2 and `r sprintf("%.1f", wt_range$median_range_E1)` for ECOG 1.
+- **Complete cases** (no imputed value in the model): PPS per 10 points ECOG ≥2 `r with(filter(cc_row, endpoint == "PPS", measure == "ECOG ≥2"), fmt_ratio_text(ratio, r_lo, r_hi))` and ECOG 1 `r with(filter(cc_row, endpoint == "PPS", measure == "ECOG 1"), fmt_ratio_text(ratio, r_lo, r_hi))`; mPFS `r with(filter(cc_row, endpoint == "mPFS", measure == "ECOG ≥2"), fmt_ratio_text(ratio, r_lo, r_hi))` and `r with(filter(cc_row, endpoint == "mPFS", measure == "ECOG 1"), fmt_ratio_text(ratio, r_lo, r_hi))`.
+- **Effect modification (exploratory; Supplementary Methods S7).** P for interaction `r em_p("Treatment class")` for treatment class (chemotherapy vs other) and `r em_p("Number of agents")` for number of agents (1, 2, ≥3), across the three fitness measures and four outcomes.
+
+# Output files
+
+```{r output-map}
+out_map <- tribble(
+  ~Item, ~File,
+  "Figure 1.jpg",
+  "Figure 2.jpg",
+  "Figure 3.jpg",
+  "Figure S1.jpg",
+  "Figure S2.jpg",
+  "Table 1.docx",
+  "Table 2.docx",
+  "Table S1.docx",
+  "Table S2.docx",
+  "Table S3.docx",
+  "Table S4.docx",
+  "Table S5.docx",
+  "Table S6.docx",
+  "imputation_mice.rds")
+
+out_map |> mutate(Exists = file.exists(file.path(params$out_dir, File)))
+```
+
+# Session information
+
+```{r session}
+sessionInfo()
+```
